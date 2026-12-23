@@ -232,7 +232,9 @@ ff-jobs/
 ├── templates/               # Template LuaLaTeX imutável e somente-leitura (ats_optmized.tex)
 ├── tests/                   # Suíte automatizada pytest (37 testes em 6 módulos)
 ├── LICENSE                  # Licença MIT
-└── pyproject.toml           # Metadados PEP 621, dependências, script CLI e regras Ruff/Pytest
+├── poetry.lock              # Lockfile reprodutível de dependências gerenciado pelo Poetry
+├── poetry.toml              # Configuração local do Poetry (virtualenvs.in-project = true)
+└── pyproject.toml           # Metadados PEP 621, build poetry-core, script CLI e regras Ruff/Pytest
 ```
 
 <details>
@@ -287,7 +289,9 @@ ff-jobs/
 │   └── test_template_spec.py                                      # 2 testes de inspeção read-only e invariante preamble + body
 ├── .gitignore                                                     # Bloqueio de segredos, configs pessoais, data/, output/ e aux TeX
 ├── LICENSE                                                        # Licença MIT
-├── pyproject.toml                                                 # Build setuptools, entry-point ff-jobs e lint Ruff
+├── poetry.lock                                                    # Lockfile reprodutível do Poetry
+├── poetry.toml                                                    # Configura ambiente virtual local em .venv/
+├── pyproject.toml                                                 # Build poetry-core, entry-point ff-jobs e lint Ruff
 └── README.md                                                      # Documentação principal do projeto
 ```
 
@@ -300,7 +304,7 @@ ff-jobs/
 ### Pré-requisitos de Ambiente
 
 * **Sistema Operacional**: Linux (homologado em Debian/Ubuntu com TeX Live 2023+ e Poppler 24+).
-* **Runtime Python**: **Python `>= 3.12`** (`pip` com `venv` ou `uv`).
+* **Runtime Python**: **Python `>= 3.12, < 4.0`** com **Poetry 2.0+** (ou `pip`/`uv`).
 * **Toolchain Tipográfica e Inspeção de PDF**:
   * `latexmk` + `lualatex` (`texlive-luatex`, `texlive-latex-extra`, `texlive-lang-portuguese`);
   * Família tipográfica **Noto Sans** instalada no sistema (`fonts-noto-core`);
@@ -321,16 +325,14 @@ sudo apt-get update && sudo apt-get install -y \
   latexmk texlive-luatex texlive-latex-extra texlive-lang-portuguese \
   fonts-noto-core poppler-utils git
 
-# 2a. Cria virtualenv Python 3.12+ e instala o pacote em modo editável com dependências de dev
-python3 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -e ".[dev]"
+# 2a. Instala dependências e o pacote em .venv/ via Poetry (recomendado)
+poetry install
 
-# 2b. Alternativa equivalente utilizando uv
-# uv sync --dev
+# 2b. Opcional: expõe o comando `ff-jobs` globalmente no seu usuário (~/.local/bin no PATH)
+ln -sf "$(pwd)/.venv/bin/ff-jobs" ~/.local/bin/ff-jobs
 
 # 3. Confirma o entrypoint da CLI
-.venv/bin/ff-jobs --version
+poetry run ff-jobs --version
 ```
 
 ### 2. Execução da Suíte de Testes e Verificação Estática

@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=77.0"]
-build-backend = "setuptools.build_meta"
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "ff-jobs"
 version = "0.1.0"
 description = "CLI local determinístico e fail-closed para triagem no Rebase Jobs e geração de currículos LaTeX/PDF."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<4.0"
 license = "MIT"
 dependencies = [
     "httpx>=0.27.0",
@@ -34,9 +34,8 @@ dev = [
 [project.scripts]
 ff-jobs = "ff_jobs.cli:app"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["ff_jobs*"]
+[tool.poetry]
+packages = [{ include = "ff_jobs", from = "src" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
