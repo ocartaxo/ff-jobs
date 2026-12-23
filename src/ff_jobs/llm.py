@@ -19,8 +19,12 @@ TModel = TypeVar("TModel", bound=BaseModel)
 
 DEFAULT_OPENAI_BASE_URL: Final[str] = "https://api.openai.com/v1"
 DEFAULT_GEMINI_BASE_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_OLLAMA_BASE_URL: Final[str] = "http://localhost:11434"
 DEFAULT_OPENAI_MODEL: Final[str] = "gpt-4o-mini"
 DEFAULT_GEMINI_MODEL: Final[str] = "gemini-4-neon"
+DEFAULT_OLLAMA_TIMEOUT: Final[float] = 180.0
+
+ProviderName = Literal["openai", "gemini", "ollama"]
 
 DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
     "gemini-4-neon",
@@ -64,6 +68,63 @@ def resolve_gemini_model_name(raw_model: str) -> str:
     """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`, `gemma-4`)."""
     stripped = raw_model.strip().removeprefix("models/")
     return _GEMINI_MODEL_ALIASES.get(stripped.lower(), stripped)
+
+
+def normalize_ollama_base_url(raw_url: str | None) -> str:
+    """Normaliza `OLLAMA_HOST` / `base_url` (adiciona `http://` se sem esquema e remove `/api`)."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return DEFAULT_OLLAMA_BASE_URL
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    cleaned = cleaned.rstrip("/")
+    for suffix in ("/api", "/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+    # `OLLAMA_HOST=0.0.0.0:11434` é comum no servidor; como cliente conectamos em 127.0.0.1
+    cleaned = re.sub(r"://0\.0\.0\.0(?=:|$|/)", "://127.0.0.1", cleaned)
+    return cleaned
+
+
+def fetch_ollama_models(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout: float = 10.0,
+    transport: httpx.BaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Consulta `GET /api/tags` em uma instância Ollama local ou em cloud particular."""
+    resolved_base = normalize_ollama_base_url(base_url)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    try:
+        with httpx.Client(
+            base_url=resolved_base,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            resp = client.get("/api/tags")
+    except httpx.HTTPError as exc:
+        raise LLMConfigurationError(
+            f"Falha ao conectar ao servidor Ollama em {resolved_base}: {exc}"
+        ) from exc
+
+    if resp.status_code in (401, 403):
+        raise LLMConfigurationError(
+            f"Acesso negado pelo servidor Ollama em {resolved_base} (HTTP {resp.status_code}). "
+            "Configure OLLAMA_API_KEY ou FF_JOBS_LLM_API_KEY caso sua cloud exija autenticação."
+        )
+    if resp.status_code >= 400:
+        raise LLMConfigurationError(
+            f"Erro HTTP {resp.status_code} ao listar modelos Ollama em {resolved_base}: "
+            f"{resp.text[:400]}"
+        )
+    data = resp.json()
+    models = data.get("models", []) if isinstance(data, dict) else []
+    return [m for m in models if isinstance(m, dict)]
 
 
 class LLMError(Exception):
@@ -316,37 +377,40 @@ def _parse_llm_retry_delay_seconds(
 
 
 class StructuredHTTPLLMClient:
-    """Cliente HTTP configurável por ambiente (`openai` compatível ou `gemini`) com JSON estrito."""
+    """Cliente HTTP configurável (`openai`, `gemini` ou `ollama` local/cloud) com JSON estrito."""
 
     def __init__(
         self,
         *,
-        provider: Literal["openai", "gemini"] = "openai",
-        api_key: str,
+        provider: ProviderName = "openai",
+        api_key: str | None = None,
         model: str | None = None,
         base_url: str | None = None,
-        timeout: float | httpx.Timeout = 60.0,
+        timeout: float | httpx.Timeout | None = None,
         temperature: float = 0.0,
         transport: httpx.BaseTransport | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         max_retries_429: int = 2,
         max_backoff_seconds: float = 45.0,
     ) -> None:
-        clean_key = api_key.strip()
-        if not clean_key:
-            raise LLMConfigurationError("Chave de API do provedor LLM está vazia.")
+        clean_key = (api_key or "").strip()
+        if provider in ("openai", "gemini") and not clean_key:
+            raise LLMConfigurationError(
+                f"Chave de API obrigatória ausente para o provedor {provider!r}."
+            )
 
-        self.provider: Literal["openai", "gemini"] = provider
+        self.provider: ProviderName = provider
         self._api_key = clean_key
         self.temperature = temperature
         self._sleep_fn = sleep_fn
         self._max_retries_429 = max(0, max_retries_429)
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
-
         self._explicit_model = bool(model and model.strip())
+
         if provider == "openai":
             self.model = (model or DEFAULT_OPENAI_MODEL).strip()
             resolved_base = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+            resolved_timeout: float | httpx.Timeout = 60.0 if timeout is None else timeout
             headers = {
                 "Authorization": f"Bearer {clean_key}",
                 "Content-Type": "application/json",
@@ -355,21 +419,62 @@ class StructuredHTTPLLMClient:
             raw_model = (model or DEFAULT_GEMINI_MODEL).strip()
             self.model = resolve_gemini_model_name(raw_model)
             resolved_base = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+            resolved_timeout = 60.0 if timeout is None else timeout
             headers = {
                 "x-goog-api-key": clean_key,
                 "Content-Type": "application/json",
             }
+        elif provider == "ollama":
+            resolved_base = normalize_ollama_base_url(base_url)
+            resolved_timeout = DEFAULT_OLLAMA_TIMEOUT if timeout is None else timeout
+            raw_ollama_model = (model or "").strip()
+            if not raw_ollama_model:
+                available = self._discover_ollama_model_names(
+                    resolved_base, clean_key, transport
+                )
+                hint = (
+                    f" Modelos encontrados em {resolved_base}: {', '.join(available)}."
+                    if available
+                    else f" Nenhum modelo listado em {resolved_base} (use 'ollama pull <modelo>')."
+                )
+                raise LLMConfigurationError(
+                    "Modelo Ollama não especificado. Defina FF_JOBS_LLM_MODEL ou passe "
+                    f"'--model <nome>'.{hint}"
+                )
+            self.model = raw_ollama_model
+            headers = {"Content-Type": "application/json"}
+            if clean_key:
+                headers["Authorization"] = f"Bearer {clean_key}"
         else:
             raise LLMConfigurationError(
-                f"Provedor LLM não suportado: {provider!r} (use 'openai' ou 'gemini')."
+                f"Provedor LLM não suportado: {provider!r} "
+                "(use 'openai', 'gemini' ou 'ollama')."
             )
 
+        self.base_url = resolved_base
         self._client = httpx.Client(
             base_url=resolved_base,
             headers=headers,
-            timeout=timeout,
+            timeout=resolved_timeout,
             transport=transport,
         )
+
+    @staticmethod
+    def _discover_ollama_model_names(
+        base_url: str,
+        api_key: str,
+        transport: httpx.BaseTransport | None,
+    ) -> list[str]:
+        try:
+            models = fetch_ollama_models(
+                base_url=base_url,
+                api_key=api_key or None,
+                timeout=5.0,
+                transport=transport,
+            )
+            return [str(m["name"]) for m in models if m.get("name")]
+        except LLMConfigurationError:
+            return []
 
     def close(self) -> None:
         self._client.close()
@@ -387,7 +492,13 @@ class StructuredHTTPLLMClient:
     ) -> httpx.Response:
         attempt = 0
         while True:
-            resp = self._client.post(path, json=json_body)
+            try:
+                resp = self._client.post(path, json=json_body)
+            except httpx.HTTPError as exc:
+                raise LLMConfigurationError(
+                    f"Falha de conexão/timeout ao chamar provedor {self.provider!r} "
+                    f"em {self.base_url}{path}: {exc}"
+                ) from exc
             if resp.status_code != 429:
                 return resp
             if _is_unrecoverable_model_quota_429(resp) or attempt >= self._max_retries_429:
@@ -446,6 +557,58 @@ class StructuredHTTPLLMClient:
                 raise LLMOutputValidationError(
                     f"Resposta sem choices[0].message.content do provedor LLM: {data!r}"
                 ) from exc
+        elif self.provider == "ollama":
+            # API nativa do Ollama (/api/chat) com Structured Outputs via campo `format`
+            ollama_schema = to_gemini_json_schema(model_cls)
+            request_body = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "stream": False,
+                "format": ollama_schema,
+                "options": {
+                    "temperature": self.temperature,
+                },
+            }
+            response = self._post_with_retry_429("/api/chat", request_body)
+            if response.status_code == 429:
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no servidor Ollama ({self.base_url}, "
+                    f"model={self.model!r}): {response.text[:1200]}"
+                )
+            if response.status_code in (401, 403):
+                raise LLMConfigurationError(
+                    f"Acesso negado pelo servidor Ollama em {self.base_url} "
+                    f"(HTTP {response.status_code}). Defina OLLAMA_API_KEY ou "
+                    f"FF_JOBS_LLM_API_KEY se sua cloud exigir token Bearer."
+                )
+            if response.status_code == 404:
+                raise LLMConfigurationError(
+                    f"Modelo ou rota não encontrada no servidor Ollama em {self.base_url} "
+                    f"(model={self.model!r}, HTTP 404): {response.text[:600]}"
+                )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no servidor Ollama ({self.base_url}): "
+                    f"{response.text[:1200]}"
+                )
+            data = response.json()
+            try:
+                raw_content = data["message"]["content"]
+            except (KeyError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem message.content do servidor Ollama: {data!r}"
+                ) from exc
+            if isinstance(raw_content, str):
+                # Remove eventual bloco <think>...</think> caso modelo de raciocínio o emita
+                raw_content = re.sub(
+                    r"^\s*<think>.*?</think>\s*",
+                    "",
+                    raw_content,
+                    flags=re.DOTALL,
+                )
         else:
             gemini_schema = to_gemini_json_schema(model_cls)
             request_body = {
@@ -564,35 +727,66 @@ class StructuredHTTPLLMClient:
 def create_llm_client_from_env(
     *,
     environ: Mapping[str, str] | None = None,
+    provider_override: str | None = None,
+    model_override: str | None = None,
+    base_url_override: str | None = None,
     transport: httpx.BaseTransport | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> StructuredHTTPLLMClient:
-    """Instancia `StructuredHTTPLLMClient` lendo segredos exclusivamente do ambiente."""
+    """Instancia `StructuredHTTPLLMClient` via ambiente (`openai`, `gemini` ou `ollama`)."""
     env = environ if environ is not None else os.environ
-    raw_provider = env.get("FF_JOBS_LLM_PROVIDER", "").strip().lower()
+    raw_provider = (
+        provider_override.strip().lower()
+        if provider_override and provider_override.strip()
+        else env.get("FF_JOBS_LLM_PROVIDER", "").strip().lower()
+    )
 
     if not raw_provider:
         if env.get("OPENAI_API_KEY") or env.get("FF_JOBS_LLM_API_KEY"):
             raw_provider = "openai"
         elif env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY"):
             raw_provider = "gemini"
+        elif env.get("OLLAMA_HOST") or env.get("OLLAMA_API_KEY"):
+            raw_provider = "ollama"
         else:
             raw_provider = "openai"
 
-    if raw_provider not in ("openai", "gemini"):
+    if raw_provider not in ("openai", "gemini", "ollama"):
         raise LLMConfigurationError(
-            f"FF_JOBS_LLM_PROVIDER inválido: {raw_provider!r} (esperado 'openai' ou 'gemini')."
+            f"Provedor LLM inválido: {raw_provider!r} "
+            "(esperado 'openai', 'gemini' ou 'ollama')."
         )
-    provider: Literal["openai", "gemini"] = "gemini" if raw_provider == "gemini" else "openai"
+    provider: ProviderName = raw_provider  # type: ignore[assignment]
+
+    raw_timeout = env.get("FF_JOBS_LLM_TIMEOUT", "").strip()
+    timeout_val: float | None = None
+    if raw_timeout:
+        try:
+            timeout_val = float(raw_timeout)
+        except ValueError as exc:
+            raise LLMConfigurationError(
+                f"FF_JOBS_LLM_TIMEOUT inválido: {raw_timeout!r} (esperado número em segundos)."
+            ) from exc
+
+    model = (
+        model_override.strip()
+        if model_override and model_override.strip()
+        else env.get("FF_JOBS_LLM_MODEL", "").strip() or None
+    )
 
     if provider == "openai":
         api_key = (env.get("FF_JOBS_LLM_API_KEY") or env.get("OPENAI_API_KEY") or "").strip()
         if not api_key:
             raise LLMConfigurationError(
                 "Chave de API LLM ausente. Defina FF_JOBS_LLM_API_KEY ou OPENAI_API_KEY "
-                "(ou configure FF_JOBS_LLM_PROVIDER=gemini com GEMINI_API_KEY)."
+                "(ou use --provider gemini / --provider ollama)."
             )
-    else:
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+        )
+    elif provider == "gemini":
         api_key = (
             env.get("FF_JOBS_LLM_API_KEY")
             or env.get("GEMINI_API_KEY")
@@ -603,14 +797,30 @@ def create_llm_client_from_env(
             raise LLMConfigurationError(
                 "Chave de API Gemini ausente. Defina FF_JOBS_LLM_API_KEY ou GEMINI_API_KEY."
             )
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+        )
+    else:
+        # Provedor Ollama: suporta execução local sem chave ou cloud particular com Bearer token
+        api_key = (env.get("FF_JOBS_LLM_API_KEY") or env.get("OLLAMA_API_KEY") or "").strip()
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else (
+                env.get("FF_JOBS_LLM_BASE_URL", "").strip()
+                or env.get("OLLAMA_HOST", "").strip()
+                or DEFAULT_OLLAMA_BASE_URL
+            )
+        )
 
-    model = env.get("FF_JOBS_LLM_MODEL", "").strip() or None
-    base_url = env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
     return StructuredHTTPLLMClient(
         provider=provider,
-        api_key=api_key,
+        api_key=api_key or None,
         model=model,
         base_url=base_url,
+        timeout=timeout_val,
         transport=transport,
         sleep_fn=sleep_fn,
     )

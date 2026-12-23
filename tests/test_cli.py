@@ -20,6 +20,8 @@ from ff_jobs.llm import (
     LLMQuotaExceededError,
     StructuredHTTPLLMClient,
     create_llm_client_from_env,
+    fetch_ollama_models,
+    normalize_ollama_base_url,
 )
 from ff_jobs.rebase import RebaseClient
 from ff_jobs.schemas import (
@@ -817,3 +819,114 @@ def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
         assert rec is not None
         assert rec.attempts == 0
         assert rec.last_error is None
+
+
+def test_ollama_local_and_private_cloud_structured_outputs_and_model_discovery() -> None:
+    assert normalize_ollama_base_url(None) == "http://localhost:11434"
+    assert normalize_ollama_base_url("0.0.0.0:11434") == "http://127.0.0.1:11434"
+    assert (
+        normalize_ollama_base_url("https://ollama.minha-cloud.internal/api/")
+        == "https://ollama.minha-cloud.internal"
+    )
+
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Go", "PostgreSQL"],
+            "nice_to_haves": ["Docker"],
+            "detected_language": "pt",
+        }
+    )
+
+    captured_auth: list[str | None] = []
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        captured_auth.append(request.headers.get("Authorization"))
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "qwen3:14b",
+                            "size": 9_000_000_000,
+                            "details": {
+                                "family": "qwen3",
+                                "parameter_size": "14B",
+                                "quantization_level": "Q4_K_M",
+                            },
+                        },
+                        {"name": "gemma4:12b", "size": 7_500_000_000, "details": {}},
+                    ]
+                },
+            )
+        if request.url.path == "/api/chat":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["stream"] is False
+            assert body["model"] == "qwen3:14b"
+            assert isinstance(body["format"], dict)
+            assert body["format"]["type"] == "object"
+            # Simula modelo de raciocínio local emitindo <think> antes do JSON
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": f"<think>analisando vaga...</think>\n{sample_spec_json}",
+                    },
+                    "done": True,
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    mock_transport = httpx.MockTransport(ollama_handler)
+
+    # 1. Descoberta de modelos via GET /api/tags
+    discovered = fetch_ollama_models(
+        base_url="https://ollama.minha-cloud.internal",
+        api_key="cloud-secret-token",
+        transport=mock_transport,
+    )
+    assert [m["name"] for m in discovered] == ["qwen3:14b", "gemma4:12b"]
+    assert captured_auth[-1] == "Bearer cloud-secret-token"
+
+    # 2. Ollama local sem API key (não exige token)
+    with create_llm_client_from_env(
+        environ={"OLLAMA_HOST": "127.0.0.1:11434"},
+        provider_override="ollama",
+        model_override="qwen3:14b",
+        transport=mock_transport,
+    ) as local_ollama:
+        assert local_ollama.provider == "ollama"
+        assert local_ollama.base_url == "http://127.0.0.1:11434"
+        spec = local_ollama.extract_job_spec(
+            job_payload={"title": "Engenheiro Go"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec.must_haves == ["Go", "PostgreSQL"]
+        assert captured_auth[-1] is None
+
+    # 3. Ollama em cloud particular com OLLAMA_API_KEY + OLLAMA_HOST
+    with create_llm_client_from_env(
+        environ={
+            "FF_JOBS_LLM_PROVIDER": "ollama",
+            "FF_JOBS_LLM_MODEL": "qwen3:14b",
+            "OLLAMA_HOST": "https://ollama.minha-cloud.internal/api",
+            "OLLAMA_API_KEY": "private-cloud-token",
+        },
+        transport=mock_transport,
+    ) as cloud_ollama:
+        assert cloud_ollama.base_url == "https://ollama.minha-cloud.internal"
+        spec_cloud = cloud_ollama.extract_job_spec(
+            job_payload={"title": "Engenheiro Go"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_cloud.detected_language == "pt"
+        assert captured_auth[-1] == "Bearer private-cloud-token"
+
+    # 4. Sem --model lista os modelos disponíveis no servidor Ollama na mensagem de erro
+    with pytest.raises(LLMConfigurationError, match="qwen3:14b, gemma4:12b"):
+        create_llm_client_from_env(
+            environ={"FF_JOBS_LLM_PROVIDER": "ollama"},
+            transport=mock_transport,
+        )

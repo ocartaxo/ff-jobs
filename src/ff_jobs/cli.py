@@ -31,7 +31,13 @@ from ff_jobs.evidence import (
     DEFAULT_EVIDENCE_GRAPH_PATH,
     build_evidence_graph_with_status,
 )
-from ff_jobs.llm import LLMClient, LLMError, create_llm_client_from_env
+from ff_jobs.llm import (
+    LLMClient,
+    LLMError,
+    create_llm_client_from_env,
+    fetch_ollama_models,
+    normalize_ollama_base_url,
+)
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
 from ff_jobs.schemas import EvidenceGraph
@@ -305,6 +311,36 @@ def create_app(
                 help="Processa exclusivamente um slug específico em estado NEW.",
             ),
         ] = None,
+        provider: Annotated[
+            str | None,
+            typer.Option(
+                "--provider",
+                help=(
+                    "Provedor LLM ('gemini', 'ollama' ou 'openai'; "
+                    "sobrepõe FF_JOBS_LLM_PROVIDER)."
+                ),
+            ),
+        ] = None,
+        model: Annotated[
+            str | None,
+            typer.Option(
+                "--model",
+                help=(
+                    "Modelo LLM (ex.: 'qwen3:14b', 'gemma4:12b', 'carbon'; "
+                    "sobrepõe FF_JOBS_LLM_MODEL)."
+                ),
+            ),
+        ] = None,
+        llm_base_url: Annotated[
+            str | None,
+            typer.Option(
+                "--llm-base-url",
+                help=(
+                    "URL base do provedor LLM/Ollama local ou cloud privada "
+                    "(sobrepõe FF_JOBS_LLM_BASE_URL / OLLAMA_HOST)."
+                ),
+            ),
+        ] = None,
         sources_config: Annotated[
             Path,
             typer.Option("--sources-config", envvar="FF_JOBS_SOURCES_CONFIG"),
@@ -361,7 +397,19 @@ def create_app(
                 console.print("[yellow]Nenhuma vaga NEW elegível para build.[/yellow]")
                 return
 
-            with _managed_ctx(resolved_llm_factory()) as llm_client:
+            active_llm_factory = (
+                (
+                    lambda: create_llm_client_from_env(
+                        provider_override=provider,
+                        model_override=model,
+                        base_url_override=llm_base_url,
+                    )
+                )
+                if llm_factory is None
+                else resolved_llm_factory
+            )
+
+            with _managed_ctx(active_llm_factory()) as llm_client:
                 outcomes = build_pending_jobs(
                     jobs=target_jobs,
                     repository=repository,
@@ -538,6 +586,60 @@ def create_app(
 
         remote_msg = " + ocultada no Rebase" if hide_remote else ""
         console.print(f"[bold green]Vaga {slug!r} descartada localmente{remote_msg}.[/bold green]")
+
+    @cli_app.command("models")
+    def cmd_models(
+        llm_base_url: Annotated[
+            str | None,
+            typer.Option(
+                "--llm-base-url",
+                help=(
+                    "URL do servidor Ollama local ou cloud privada "
+                    "(padrão: OLLAMA_HOST ou http://localhost:11434)."
+                ),
+            ),
+        ] = None,
+    ) -> None:
+        """Lista modelos disponíveis em um servidor Ollama local ou em cloud particular."""
+        import os
+
+        raw_url = (
+            llm_base_url
+            or os.environ.get("FF_JOBS_LLM_BASE_URL")
+            or os.environ.get("OLLAMA_HOST")
+        )
+        resolved_url = normalize_ollama_base_url(raw_url)
+        api_key = os.environ.get("FF_JOBS_LLM_API_KEY") or os.environ.get("OLLAMA_API_KEY")
+
+        try:
+            models = fetch_ollama_models(base_url=resolved_url, api_key=api_key)
+        except LLMError as exc:
+            err_console.print(f"[bold red]Erro ao consultar Ollama:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        table = Table(title=f"Modelos Ollama em {resolved_url} ({len(models)})")
+        table.add_column("Modelo (--model)", style="cyan")
+        table.add_column("Família")
+        table.add_column("Parâmetros")
+        table.add_column("Quantização")
+        table.add_column("Tamanho (GB)", justify="right")
+
+        for item in models:
+            details = item.get("details") if isinstance(item.get("details"), dict) else {}
+            size_bytes = item.get("size")
+            size_gb = (
+                f"{float(size_bytes) / (1024**3):.2f}"
+                if isinstance(size_bytes, int | float)
+                else "-"
+            )
+            table.add_row(
+                str(item.get("name") or ""),
+                str(details.get("family") or "-"),
+                str(details.get("parameter_size") or "-"),
+                str(details.get("quantization_level") or "-"),
+                size_gb,
+            )
+        console.print(table)
 
     return cli_app
 

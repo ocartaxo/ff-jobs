@@ -55,11 +55,19 @@ Nunca salve segredos em arquivos versionados. Exporte no shell (ou em `~/.config
 # após aceitar comunicações em https://rebasedev.com.br/jobs/perfil/aceite)
 export REBASE_API_TOKEN="rbj_..."
 
-# Provedor LLM ("openai" compatível por padrão, ou "gemini")
-export FF_JOBS_LLM_PROVIDER="openai"          # ou "gemini"
-export OPENAI_API_KEY="sk-..."                # ou GEMINI_API_KEY="..."
-# Opcionais:
-# export FF_JOBS_LLM_MODEL="gemini-4-neon"      # cadeia Gemini: gemini-4-neon -> gemini-4-carbon -> gemini-4-hydrogen -> gemini-3.8-flash -> gemini-gemma-4
+# Provedor LLM ("gemini", "ollama" local/cloud privada, ou "openai" compatível)
+export FF_JOBS_LLM_PROVIDER="gemini"          # "gemini" | "ollama" | "openai"
+export GEMINI_API_KEY="..."                   # ou OPENAI_API_KEY="sk-..."
+
+# --- Opção: Ollama (Local ou Cloud Particular) ---
+# export FF_JOBS_LLM_PROVIDER="ollama"
+# export FF_JOBS_LLM_MODEL="qwen3:14b"        # modelo instalado no servidor Ollama
+# export OLLAMA_HOST="http://localhost:11434" # ou URL HTTPS da sua cloud particular
+# export OLLAMA_API_KEY="..."                 # opcional: Bearer token caso sua cloud privada exija auth
+# export FF_JOBS_LLM_TIMEOUT="180"            # opcional: timeout em segundos (padrão Ollama: 180s)
+
+# --- Opção: Cadeia e overrides Gemini / OpenAI ---
+# export FF_JOBS_LLM_MODEL="gemini-4-neon"    # cadeia Gemini: gemini-4-neon -> gemini-4-carbon -> gemini-4-hydrogen -> gemini-3.8-flash -> gemini-gemma-4
 # export FF_JOBS_LLM_BASE_URL="https://api.openai.com/v1"
 ```
 
@@ -93,6 +101,11 @@ ff-jobs fetch --max-pages 2
 # 3. Executa Hard-Blocker Gate + síntese LLM + render + 5 gates (até 3 ciclos por vaga)
 ff-jobs build --limit 5
 ff-jobs build --slug senior-backend-engineer-123
+
+# 3b. Selecionar e executar modelos via Ollama (local ou cloud particular):
+ff-jobs models --llm-base-url http://localhost:11434
+ff-jobs build --provider ollama --model qwen3:14b --limit 3
+ff-jobs build --provider ollama --model gemma4:27b --llm-base-url https://ollama.minha-cloud.internal
 
 # 4. Exibe a fila READY_TO_APPLY ordenada por score e exporta checklist Markdown
 ff-jobs queue --export output/fila.md
