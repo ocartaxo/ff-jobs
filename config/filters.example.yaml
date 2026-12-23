@@ -1,0 +1,43 @@
+# Exemplo de configuração de filtros de busca e corte (copie para config/filters.yaml)
+
+# Slugs oficiais de skills do Rebase Jobs (máximo de 10 slugs por requisição em GET /api/v1/agent/jobs).
+# Consulte `GET /api/v1/meta` para o dicionário oficial atualizado.
+target_stack:
+  - python
+  - go
+  - postgres
+  - redis
+  - kafka
+  - docker
+  - kubernetes
+  - aws
+  - microservices
+  - distributed-systems
+
+# Modo de combinação das skills na API ("ou" = pelo menos 1 skill; "e" = todas simultaneamente)
+skills_modo: "ou"
+
+# Níveis desejados (valores válidos: junior, pleno, senior, staff, lideranca; [] para todos)
+nivel:
+  - senior
+  - staff
+
+# Modelos de contratação aceitos (valores válidos: clt, pj, eor, nao-informado; [] para todos)
+modelo:
+  - pj
+  - eor
+
+# Termo de busca livre opcional (2 a 80 caracteres; deixe "" para desativar)
+q: ""
+
+# Termos e regras de exclusão dura (descarta vagas antes ou durante o Hard-Blocker Gate)
+hard_exclusions:
+  - wordpress
+  - salesforce
+  - sap
+  - estágio
+  - presencial exclusivo
+  - relocation required
+
+# Cobertura mínima exigida dos requisitos obrigatórios (must_haves) contra o grafo de evidências (0.0 a 1.0)
+min_must_have_score: 0.60

@@ -1,0 +1,15 @@
+# Exemplo de configuração das fontes primárias do candidato (copie para config/sources.yaml)
+
+# Autor ou e-mail utilizado nos commits próprios (`git log --author="<git_author>"`)
+git_author: "Seu Nome <seu.email@exemplo.com>"
+
+# Caminhos locais absolutos ou relativos dos repositórios Git a indexar no grafo de evidências
+repos:
+  - "/caminho/para/seu-repositorio-backend"
+  - "/caminho/para/seu-repositorio-plataforma"
+
+# Arquivo YAML/JSON com fatos de carreira e métricas de negócio não-versionáveis em código
+business_metrics_path: "config/business_metrics.yaml"
+
+# Caminho do template LaTeX base (estritamente somente-leitura)
+template_path: "templates/ats_optmized.tex"
