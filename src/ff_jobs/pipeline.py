@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from ff_jobs.config import DEFAULT_OUTPUT_DIR
 from ff_jobs.db import JobRecord, JobRepository, JobStatus
-from ff_jobs.llm import LLMClient, LLMError
+from ff_jobs.llm import LLMClient, LLMConfigurationError, LLMError
 from ff_jobs.render import write_cv_tex
 from ff_jobs.schemas import CVData, EvidenceGraph
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
@@ -102,6 +102,8 @@ def process_new_job(
             job_payload=job_payload,
             evidence_graph=evidence_graph,
         )
+    except LLMConfigurationError:
+        raise
     except (LLMError, ValidationError, ValueError) as exc:
         err_msg = f"Falha ao extrair JobSpec via LLM: {exc}"
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -163,6 +165,8 @@ def process_new_job(
                 gate_errors=gate_errors,
                 previous_cv_data=previous_cv,
             )
+        except LLMConfigurationError:
+            raise
         except (LLMError, ValidationError, ValueError) as exc:
             err_line = f"Ciclo {cycle}: falha na síntese/schema de CVData: {exc}"
             gate_errors = [err_line]
@@ -281,6 +285,8 @@ def build_pending_jobs(
                 candidate_context=candidate_context,
                 max_cycles=max_cycles,
             )
+        except LLMConfigurationError:
+            raise
         except Exception as exc:
             err_msg = f"Erro inesperado no pipeline para {job.slug!r}: {exc}"
             job_dir = Path(output_dir) / job.slug

@@ -59,7 +59,7 @@ export REBASE_API_TOKEN="rbj_..."
 export FF_JOBS_LLM_PROVIDER="openai"          # ou "gemini"
 export OPENAI_API_KEY="sk-..."                # ou GEMINI_API_KEY="..."
 # Opcionais:
-# export FF_JOBS_LLM_MODEL="gpt-4o-mini"      # padrão: gpt-4o-mini (openai) | gemini-2.5-flash (gemini)
+# export FF_JOBS_LLM_MODEL="gemini-4-neon"      # padrão Gemini: gemini-4-neon (aceita também aliases: neon, carbon, hydrogen)
 # export FF_JOBS_LLM_BASE_URL="https://api.openai.com/v1"
 ```
 

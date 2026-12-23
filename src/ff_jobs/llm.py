@@ -18,7 +18,32 @@ TModel = TypeVar("TModel", bound=BaseModel)
 DEFAULT_OPENAI_BASE_URL: Final[str] = "https://api.openai.com/v1"
 DEFAULT_GEMINI_BASE_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_OPENAI_MODEL: Final[str] = "gpt-4o-mini"
-DEFAULT_GEMINI_MODEL: Final[str] = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL: Final[str] = "gemini-4-neon"
+
+DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+)
+
+_GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
+    "neon": "gemini-4-neon",
+    "gemini-neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+    "gemini-carbon": "gemini-4-carbon",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "helium": "gemini-helium",
+    "gemini-helium": "gemini-helium",
+}
+
+
+def resolve_gemini_model_name(raw_model: str) -> str:
+    """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`)."""
+    stripped = raw_model.strip().removeprefix("models/")
+    return _GEMINI_MODEL_ALIASES.get(stripped.lower(), stripped)
 
 
 class LLMError(Exception):
@@ -81,6 +106,34 @@ def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
 
     _enforce_strict(schema)
     return schema
+
+
+def to_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Gera JSON Schema enxuto com `$defs` resolvidos inline para `responseJsonSchema` do Gemini."""
+    raw_schema = copy.deepcopy(model_cls.model_json_schema())
+    defs: dict[str, Any] = raw_schema.pop("$defs", {})
+
+    def _resolve_and_clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                ref_target = str(node["$ref"])
+                prefix = "#/$defs/"
+                if ref_target.startswith(prefix):
+                    def_name = ref_target.removeprefix(prefix)
+                    if def_name in defs:
+                        return _resolve_and_clean(copy.deepcopy(defs[def_name]))
+            cleaned: dict[str, Any] = {}
+            for key, val in node.items():
+                if key in ("title", "default", "$defs"):
+                    continue
+                cleaned[key] = _resolve_and_clean(val)
+            return cleaned
+        if isinstance(node, list):
+            return [_resolve_and_clean(item) for item in node]
+        return node
+
+    resolved = _resolve_and_clean(raw_schema)
+    return resolved if isinstance(resolved, dict) else raw_schema
 
 
 def _build_job_spec_prompts(
@@ -169,6 +222,7 @@ class StructuredHTTPLLMClient:
         self._api_key = clean_key
         self.temperature = temperature
 
+        self._explicit_model = bool(model and model.strip())
         if provider == "openai":
             self.model = (model or DEFAULT_OPENAI_MODEL).strip()
             resolved_base = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
@@ -177,7 +231,8 @@ class StructuredHTTPLLMClient:
                 "Content-Type": "application/json",
             }
         elif provider == "gemini":
-            self.model = (model or DEFAULT_GEMINI_MODEL).strip()
+            raw_model = (model or DEFAULT_GEMINI_MODEL).strip()
+            self.model = resolve_gemini_model_name(raw_model)
             resolved_base = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
             headers = {
                 "x-goog-api-key": clean_key,
@@ -232,6 +287,11 @@ class StructuredHTTPLLMClient:
                 },
             }
             response = self._client.post("/chat/completions", json=request_body)
+            if response.status_code in (401, 403, 404):
+                raise LLMConfigurationError(
+                    f"Erro HTTP {response.status_code} de configuração/modelo no provedor "
+                    f"OpenAI-compatível (model={self.model!r}): {response.text[:400]}"
+                )
             if response.status_code >= 400:
                 raise LLMError(
                     f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
@@ -246,30 +306,60 @@ class StructuredHTTPLLMClient:
                 ) from exc
         else:
             # Gemini REST v1beta generateContent com responseMimeType + responseJsonSchema
-            gemini_schema = model_cls.model_json_schema()
+            gemini_schema = to_gemini_json_schema(model_cls)
             request_body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                 "generationConfig": {
-                    "temperature": self.temperature,
                     "responseMimeType": "application/json",
                     "responseJsonSchema": gemini_schema,
                 },
             }
-            response = self._client.post(
-                f"/models/{self.model}:generateContent",
-                json=request_body,
+            candidate_models: tuple[str, ...] = (
+                (self.model,)
+                if self._explicit_model
+                else (
+                    self.model,
+                    *(m for m in DEFAULT_GEMINI_FALLBACK_MODELS if m != self.model),
+                )
             )
+            response: httpx.Response | None = None
+            for candidate_model in candidate_models:
+                resp = self._client.post(
+                    f"/models/{candidate_model}:generateContent",
+                    json=request_body,
+                )
+                response = resp
+                if resp.status_code == 404 and not self._explicit_model:
+                    continue
+                self.model = candidate_model
+                break
+
+            assert response is not None
+            if response.status_code in (401, 403, 404):
+                raise LLMConfigurationError(
+                    f"Erro HTTP {response.status_code} de configuração/modelo no provedor Gemini "
+                    f"(model={self.model!r}; ajuste FF_JOBS_LLM_MODEL se necessário): "
+                    f"{response.text[:400]}"
+                )
             if response.status_code >= 400:
                 raise LLMError(
                     f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:400]}"
                 )
             data = response.json()
             try:
-                raw_content = data["candidates"][0]["content"]["parts"][0]["text"]
+                parts = data["candidates"][0]["content"]["parts"]
+                non_thought_texts = [
+                    part["text"]
+                    for part in parts
+                    if isinstance(part, dict)
+                    and not part.get("thought")
+                    and isinstance(part.get("text"), str)
+                ]
+                raw_content = non_thought_texts[-1] if non_thought_texts else parts[-1]["text"]
             except (KeyError, IndexError, TypeError) as exc:
                 raise LLMOutputValidationError(
-                    f"Resposta sem candidates[0].content.parts[0].text do Gemini: {data!r}"
+                    f"Resposta sem candidates[0].content.parts[*].text do Gemini: {data!r}"
                 ) from exc
 
         try:

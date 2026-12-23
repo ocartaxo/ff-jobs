@@ -619,23 +619,66 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         assert spec.must_haves == ["Python"]
         assert spec.detected_language == "en"
 
+    seen_gemini_paths: list[str] = []
+
     def gemini_handler(request: httpx.Request) -> httpx.Response:
-        assert ":generateContent" in request.url.path
+        seen_gemini_paths.append(request.url.path)
         assert request.headers["x-goog-api-key"] == "gem-test"
+        body = json.loads(request.content.decode("utf-8"))
+        assert "$defs" not in json.dumps(body["generationConfig"]["responseJsonSchema"])
+        if request.url.path == "/v1beta/models/gemini-4-neon:generateContent":
+            # Simula conta sem acesso ao Neon fazendo fallback automático para Carbon
+            return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND"}})
         return httpx.Response(
             200,
-            json={"candidates": [{"content": {"parts": [{"text": sample_spec_json}]}}]},
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "raciocínio interno..."},
+                                {"text": sample_spec_json},
+                            ]
+                        }
+                    }
+                ]
+            },
         )
 
+    # Alias curto 'carbon' resolve para gemini-4-carbon diretamente
     with create_llm_client_from_env(
-        environ={"FF_JOBS_LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "gem-test"},
+        environ={
+            "FF_JOBS_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "gem-test",
+            "FF_JOBS_LLM_MODEL": "carbon",
+        },
         transport=httpx.MockTransport(gemini_handler),
-    ) as gemini_client:
-        spec2 = gemini_client.extract_job_spec(
+    ) as carbon_client:
+        assert carbon_client.model == "gemini-4-carbon"
+        spec2 = carbon_client.extract_job_spec(
             job_payload={"title": "Python Eng"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec2.nice_to_haves == ["Docker"]
+        assert seen_gemini_paths[-1] == "/v1beta/models/gemini-4-carbon:generateContent"
+
+    # Sem FF_JOBS_LLM_MODEL: inicia em gemini-4-neon e faz fallback automático em 404 para carbon
+    seen_gemini_paths.clear()
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(gemini_handler),
+    ) as default_gemini:
+        assert default_gemini.model == "gemini-4-neon"
+        spec3 = default_gemini.extract_job_spec(
+            job_payload={"title": "Python Eng"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec3.must_haves == ["Python"]
+        assert default_gemini.model == "gemini-4-carbon"
+        assert seen_gemini_paths == [
+            "/v1beta/models/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-carbon:generateContent",
+        ]
 
     with pytest.raises(LLMConfigurationError):
         create_llm_client_from_env(environ={})
