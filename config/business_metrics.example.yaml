@@ -1,0 +1,34 @@
+# Exemplo de fatos de carreira e métricas de negócio não-versionáveis em código
+# Copie para `config/business_metrics.yaml` (ignorado pelo git).
+
+candidate:
+  full_name: "Seu Nome Completo"
+  contacts:
+    - label: "+55 11 99999-9999"
+    - label: "seu.email@exemplo.com"
+      url: "mailto:seu.email@exemplo.com"
+    - label: "LinkedIn"
+      url: "https://linkedin.com/in/seu-perfil"
+    - label: "GitHub"
+      url: "https://github.com/seu-usuario"
+
+education:
+  - degree: "Bacharelado em Ciência da Computação"
+    institution: "Sua Universidade"
+    period: "2016 -- 2020"
+    details: "Sistemas Distribuídos, Bancos de Dados, Algoritmos e Redes."
+
+experiences:
+  - role: "Senior Software Engineer"
+    company: "Empresa Atual"
+    location: "Remoto (Brasil)"
+    period: "Jan 2023 -- Atual"
+    metrics:
+      - id: "metric:latencia-p99"
+        term: "Redução de 40% na latência p99 das APIs críticas"
+
+metrics:
+  - id: "metric:disponibilidade"
+    term: "99.95% de disponibilidade anual em serviços críticos"
+  - id: "metric:idioma-en"
+    term: "Inglês Avançado (C1)"

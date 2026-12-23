@@ -277,6 +277,46 @@ def test_multi_ecosystem_manifests_js_and_go(tmp_path: Path) -> None:
     assert graph.has_term("lib") is False
 
 
+def test_evidence_builder_expands_tilde_in_repo_and_metrics_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home_user"
+    repo = fake_home / "GolandProjects" / "gotorr"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True, text=True)
+    (repo / "go.mod").write_text("module example.com/gotorr\n\ngo 1.22\n", encoding="utf-8")
+    (repo / "main.go").write_text("package main\n\nfunc main() {}\n", encoding="utf-8")
+
+    # Autor no commit sem acento ('Otavio') enquanto git_author usa 'Otávio Cartaxo <email>'
+    _git(repo, "add", ".", author_name="Otavio Cartaxo", author_email="oacartaxo@gmail.com")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: init gotorr",
+        author_name="Otavio Cartaxo",
+        author_email="oacartaxo@gmail.com",
+    )
+
+    metrics_file = fake_home / "metrics.yaml"
+    metrics_file.write_text('metrics:\n  - "99.9% uptime"\n', encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    graph = build_evidence_graph(
+        git_author="Otávio Cartaxo <oacartaxo@gmail.com>",
+        repos=["~/GolandProjects/gotorr/"],
+        business_metrics_path="~/metrics.yaml",
+        output_path="~/data/evidence_graph.json",
+    )
+
+    assert repo.resolve().as_posix() in graph.repos_head_sha
+    assert graph.has_term("Go") is True
+    assert graph.has_term("99.9% uptime") is True
+    assert (fake_home / "data" / "evidence_graph.json").is_file()
+
+
 def test_job_spec_deterministic_coverage_and_cutoff_decision() -> None:
     graph = EvidenceGraph(
         repos_head_sha={"/repo": "abc123"},

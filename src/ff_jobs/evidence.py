@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tomllib
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -165,6 +167,44 @@ def _slugify_id_part(text: str) -> str:
     return cleaned or "item"
 
 
+def _expand_user_path(raw_path: Path | str) -> Path:
+    """Expande `~` e variáveis de ambiente (`$HOME`) antes de resolver o caminho."""
+    return Path(os.path.expandvars(str(raw_path).strip())).expanduser()
+
+
+def _strip_accents(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def _build_git_author_args(git_author: str) -> list[str]:
+    """Constrói flags `--fixed-strings --author=...` decompondo `Nome <email>` e acentuação."""
+    cleaned = git_author.strip()
+    patterns: list[str] = [cleaned]
+
+    angle_match = re.fullmatch(r"(.+?)\s*<([^<>]+)>", cleaned)
+    if angle_match:
+        name_part = angle_match.group(1).strip()
+        email_part = angle_match.group(2).strip()
+        if email_part:
+            patterns.append(email_part)
+        if name_part:
+            patterns.append(name_part)
+            ascii_name = _strip_accents(name_part)
+            if ascii_name and ascii_name != name_part:
+                patterns.append(ascii_name)
+    else:
+        ascii_cleaned = _strip_accents(cleaned)
+        if ascii_cleaned and ascii_cleaned != cleaned:
+            patterns.append(ascii_cleaned)
+
+    deduped: list[str] = []
+    for pat in patterns:
+        if pat and pat not in deduped:
+            deduped.append(pat)
+    return ["--fixed-strings", *(f"--author={pat}" for pat in deduped)]
+
+
 def _git_head_sha(repo_path: Path) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
@@ -180,13 +220,14 @@ def _git_head_sha(repo_path: Path) -> str:
 
 def _extract_authored_files(repo_path: Path, git_author: str) -> dict[str, str]:
     """Executa `git log --author=<git_author> --numstat --no-merges` e mapeia `arquivo -> sha`."""
+    author_args = _build_git_author_args(git_author)
     proc = subprocess.run(
         [
             "git",
             "-C",
             str(repo_path),
             "log",
-            f"--author={git_author}",
+            *author_args,
             "--numstat",
             "--no-merges",
             "--pretty=format:COMMIT:%H",
@@ -890,7 +931,7 @@ def build_evidence_graph_with_status(
     if not clean_author:
         raise ValueError("O parâmetro 'git_author' não pode ser vazio.")
 
-    resolved_repos = [Path(r).resolve() for r in repos]
+    resolved_repos = [_expand_user_path(r).resolve() for r in repos]
     repos_head_sha: dict[str, str] = {}
     for repo_path in sorted(resolved_repos, key=lambda p: p.as_posix()):
         if not repo_path.is_dir():
@@ -900,14 +941,14 @@ def build_evidence_graph_with_status(
     metrics_file: Path | None = None
     metrics_sha256: str | None = None
     if business_metrics_path is not None and str(business_metrics_path).strip():
-        metrics_file = Path(business_metrics_path).resolve()
+        metrics_file = _expand_user_path(business_metrics_path).resolve()
         if not metrics_file.is_file():
             raise FileNotFoundError(
                 f"Arquivo business_metrics_path não encontrado: {metrics_file}"
             )
         metrics_sha256 = hashlib.sha256(metrics_file.read_bytes()).hexdigest()
 
-    resolved_output = Path(output_path)
+    resolved_output = _expand_user_path(output_path)
     if not force and resolved_output.is_file():
         try:
             cached = EvidenceGraph.model_validate_json(

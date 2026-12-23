@@ -193,7 +193,7 @@ def render_cv_tex(
     template_path: Path | str = DEFAULT_TEMPLATE_RELPATH,
 ) -> str:
     """Renderiza `.tex` completo copiando o preâmbulo byte a byte e o corpo via Jinja2."""
-    resolved_template = Path(template_path)
+    resolved_template = Path(template_path).expanduser()
     raw_template = resolved_template.read_bytes().decode("utf-8")
     preamble, _ = extract_preamble_and_body(raw_template)
 
@@ -268,8 +268,8 @@ def write_cv_tex(
     template_path: Path | str = DEFAULT_TEMPLATE_RELPATH,
 ) -> Path:
     """Renderiza e grava deterministicamente o arquivo `cv_<slug>.tex` em UTF-8."""
-    target = Path(output_tex_path)
-    resolved_template = Path(template_path).resolve()
+    target = Path(output_tex_path).expanduser()
+    resolved_template = Path(template_path).expanduser().resolve()
     if target.resolve().parent == resolved_template.parent:
         raise ValueError("É proibido gravar arquivos gerados dentro do diretório 'templates/'.")
 

@@ -1,0 +1,374 @@
+"""Interface e cliente HTTP de síntese estruturada via LLM (sem edição manual de `.tex`)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from collections.abc import Mapping, Sequence
+from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from ff_jobs.schemas import CVData, EvidenceGraph, JobSpec
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+DEFAULT_OPENAI_BASE_URL: Final[str] = "https://api.openai.com/v1"
+DEFAULT_GEMINI_BASE_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_OPENAI_MODEL: Final[str] = "gpt-4o-mini"
+DEFAULT_GEMINI_MODEL: Final[str] = "gemini-2.5-flash"
+
+
+class LLMError(Exception):
+    """Erro base da camada de síntese via LLM."""
+
+
+class LLMConfigurationError(LLMError):
+    """Configuração ou chave de API ausente nas variáveis de ambiente."""
+
+
+class LLMOutputValidationError(LLMError):
+    """Saída do LLM violou o schema JSON estrito do Pydantic."""
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    """Protocolo limpo para extração de `JobSpec` e síntese estrita de `CVData`."""
+
+    def extract_job_spec(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        evidence_graph: EvidenceGraph,
+    ) -> JobSpec:
+        """Analisa o anúncio da vaga e retorna `JobSpec` estrito."""
+
+    def synthesize_cv(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        job_spec: JobSpec,
+        evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
+        gate_errors: Sequence[str] = (),
+        previous_cv_data: CVData | None = None,
+    ) -> CVData:
+        """Gera ou corrige `CVData` em JSON estrito sem jamais tocar em arquivos `.tex`."""
+
+
+def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Converte o JSON Schema do Pydantic v2 para o formato estrito de Structured Outputs."""
+    schema = copy.deepcopy(model_cls.model_json_schema())
+
+    def _enforce_strict(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" or "properties" in node:
+                props = node.get("properties", {})
+                if isinstance(props, dict):
+                    node["additionalProperties"] = False
+                    node["required"] = list(props.keys())
+            for key, child in list(node.items()):
+                if key == "default":
+                    # Modo strict da OpenAI não permite defaults soltos em subpropriedades
+                    node.pop("default", None)
+                else:
+                    _enforce_strict(child)
+        elif isinstance(node, list):
+            for elem in node:
+                _enforce_strict(elem)
+
+    _enforce_strict(schema)
+    return schema
+
+
+def _build_job_spec_prompts(
+    job_payload: Mapping[str, Any],
+    evidence_graph: EvidenceGraph,
+) -> tuple[str, str]:
+    known_terms = sorted({item.term for item in evidence_graph.items})
+    system_prompt = (
+        "Você é um analisador técnico determinístico de vagas de engenharia de software. "
+        "Extraia exclusivamente em JSON aderente ao schema JobSpec:\n"
+        "- hard_blockers: restrições eliminatórias explícitas (ex.: cidadania/visto obrigatório "
+        "fora do Brasil, trabalho presencial exclusivo fora do país, stack incompatível).\n"
+        "- must_haves: tecnologias e competências obrigatórias.\n"
+        "- nice_to_haves: diferenciais técnicos.\n"
+        "- detected_language: 'pt' ou 'en' conforme o idioma predominante do anúncio."
+    )
+    user_prompt = json.dumps(
+        {
+            "job": dict(job_payload),
+            "candidate_verified_terms": known_terms,
+        },
+        ensure_ascii=False,
+    )
+    return system_prompt, user_prompt
+
+
+def _build_cv_synthesis_prompts(
+    *,
+    job_payload: Mapping[str, Any],
+    job_spec: JobSpec,
+    evidence_graph: EvidenceGraph,
+    candidate_context: Mapping[str, Any] | None,
+    gate_errors: Sequence[str],
+    previous_cv_data: CVData | None,
+) -> tuple[str, str]:
+    system_prompt = (
+        "Você é um motor de síntese estruturada de currículos ATS-friendly. "
+        "Você NUNCA escreve comandos LaTeX (como \\textbf, \\item ou %). Produza apenas texto "
+        "puro dentro do JSON estrito CVData obedecendo:\n"
+        "1. Todo skill, bullet e projeto DEVE referenciar um 'evidence_ref' existente em "
+        "evidence_graph.items.\n"
+        "2. É estritamente PROIBIDO citar qualquer tecnologia ausente de evidence_graph.items; "
+        "registre requisitos sem evidência em 'unsupported_requirements'.\n"
+        "3. Máximo de 3 experiências e 3 projetos, cabendo em 1 página A4.\n"
+        "4. Cada project.summary deve ter NO MÁXIMO 150 caracteres em uma única linha.\n"
+        "5. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
+    )
+    payload: dict[str, Any] = {
+        "job": dict(job_payload),
+        "job_spec": job_spec.model_dump(mode="json"),
+        "evidence_graph_items": [item.model_dump(mode="json") for item in evidence_graph.items],
+        "candidate_context": dict(candidate_context or {}),
+    }
+    if gate_errors:
+        payload["retry_instructions"] = (
+            "A tentativa anterior falhou nos gates de verificação. Corrija TODOS os erros abaixo "
+            "(compacte textos longos em caso de Overfull/ >1 página, remova termos sem evidência "
+            "e respeite <= 150 caracteres em project.summary):"
+        )
+        payload["gate_errors"] = list(gate_errors)
+    if previous_cv_data is not None:
+        payload["previous_cv_data"] = previous_cv_data.model_dump(mode="json")
+
+    return system_prompt, json.dumps(payload, ensure_ascii=False)
+
+
+class StructuredHTTPLLMClient:
+    """Cliente HTTP configurável por ambiente (`openai` compatível ou `gemini`) com JSON estrito."""
+
+    def __init__(
+        self,
+        *,
+        provider: Literal["openai", "gemini"] = "openai",
+        api_key: str,
+        model: str | None = None,
+        base_url: str | None = None,
+        timeout: float | httpx.Timeout = 60.0,
+        temperature: float = 0.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        clean_key = api_key.strip()
+        if not clean_key:
+            raise LLMConfigurationError("Chave de API do provedor LLM está vazia.")
+
+        self.provider: Literal["openai", "gemini"] = provider
+        self._api_key = clean_key
+        self.temperature = temperature
+
+        if provider == "openai":
+            self.model = (model or DEFAULT_OPENAI_MODEL).strip()
+            resolved_base = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+            headers = {
+                "Authorization": f"Bearer {clean_key}",
+                "Content-Type": "application/json",
+            }
+        elif provider == "gemini":
+            self.model = (model or DEFAULT_GEMINI_MODEL).strip()
+            resolved_base = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+            headers = {
+                "x-goog-api-key": clean_key,
+                "Content-Type": "application/json",
+            }
+        else:
+            raise LLMConfigurationError(
+                f"Provedor LLM não suportado: {provider!r} (use 'openai' ou 'gemini')."
+            )
+
+        self._client = httpx.Client(
+            base_url=resolved_base,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> StructuredHTTPLLMClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def _call_structured(
+        self,
+        *,
+        schema_name: str,
+        model_cls: type[TModel],
+        system_prompt: str,
+        user_prompt: str,
+    ) -> TModel:
+        strict_schema = to_strict_json_schema(model_cls)
+
+        if self.provider == "openai":
+            request_body: dict[str, Any] = {
+                "model": self.model,
+                "temperature": self.temperature,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": strict_schema,
+                    },
+                },
+            }
+            response = self._client.post("/chat/completions", json=request_body)
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
+                    f"{response.text[:400]}"
+                )
+            data = response.json()
+            try:
+                raw_content = data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem choices[0].message.content do provedor LLM: {data!r}"
+                ) from exc
+        else:
+            # Gemini REST v1beta generateContent com responseMimeType + responseJsonSchema
+            gemini_schema = model_cls.model_json_schema()
+            request_body = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "temperature": self.temperature,
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": gemini_schema,
+                },
+            }
+            response = self._client.post(
+                f"/models/{self.model}:generateContent",
+                json=request_body,
+            )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:400]}"
+                )
+            data = response.json()
+            try:
+                raw_content = data["candidates"][0]["content"]["parts"][0]["text"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem candidates[0].content.parts[0].text do Gemini: {data!r}"
+                ) from exc
+
+        try:
+            if isinstance(raw_content, str):
+                return model_cls.model_validate_json(raw_content)
+            return model_cls.model_validate(raw_content)
+        except ValidationError as exc:
+            raise LLMOutputValidationError(
+                f"Falha de validação Pydantic em {schema_name}: {exc}"
+            ) from exc
+
+    def extract_job_spec(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        evidence_graph: EvidenceGraph,
+    ) -> JobSpec:
+        sys_prompt, usr_prompt = _build_job_spec_prompts(job_payload, evidence_graph)
+        return self._call_structured(
+            schema_name="job_spec",
+            model_cls=JobSpec,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+        )
+
+    def synthesize_cv(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        job_spec: JobSpec,
+        evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
+        gate_errors: Sequence[str] = (),
+        previous_cv_data: CVData | None = None,
+    ) -> CVData:
+        sys_prompt, usr_prompt = _build_cv_synthesis_prompts(
+            job_payload=job_payload,
+            job_spec=job_spec,
+            evidence_graph=evidence_graph,
+            candidate_context=candidate_context,
+            gate_errors=gate_errors,
+            previous_cv_data=previous_cv_data,
+        )
+        return self._call_structured(
+            schema_name="cv_data",
+            model_cls=CVData,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+        )
+
+
+def create_llm_client_from_env(
+    *,
+    environ: Mapping[str, str] | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> StructuredHTTPLLMClient:
+    """Instancia `StructuredHTTPLLMClient` lendo segredos exclusivamente do ambiente."""
+    env = environ if environ is not None else os.environ
+    raw_provider = env.get("FF_JOBS_LLM_PROVIDER", "").strip().lower()
+
+    if not raw_provider:
+        if env.get("OPENAI_API_KEY") or env.get("FF_JOBS_LLM_API_KEY"):
+            raw_provider = "openai"
+        elif env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY"):
+            raw_provider = "gemini"
+        else:
+            raw_provider = "openai"
+
+    if raw_provider not in ("openai", "gemini"):
+        raise LLMConfigurationError(
+            f"FF_JOBS_LLM_PROVIDER inválido: {raw_provider!r} (esperado 'openai' ou 'gemini')."
+        )
+    provider: Literal["openai", "gemini"] = "gemini" if raw_provider == "gemini" else "openai"
+
+    if provider == "openai":
+        api_key = (env.get("FF_JOBS_LLM_API_KEY") or env.get("OPENAI_API_KEY") or "").strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Chave de API LLM ausente. Defina FF_JOBS_LLM_API_KEY ou OPENAI_API_KEY "
+                "(ou configure FF_JOBS_LLM_PROVIDER=gemini com GEMINI_API_KEY)."
+            )
+    else:
+        api_key = (
+            env.get("FF_JOBS_LLM_API_KEY")
+            or env.get("GEMINI_API_KEY")
+            or env.get("GOOGLE_API_KEY")
+            or ""
+        ).strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Chave de API Gemini ausente. Defina FF_JOBS_LLM_API_KEY ou GEMINI_API_KEY."
+            )
+
+    model = env.get("FF_JOBS_LLM_MODEL", "").strip() or None
+    base_url = env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+    return StructuredHTTPLLMClient(
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        transport=transport,
+    )

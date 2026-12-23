@@ -321,9 +321,9 @@ def ensure_baseline(
     force: bool = False,
 ) -> BaselineSpec:
     """Compila o template uma única vez em diretório temporário e cacheia `data/baseline.json`."""
-    resolved_template = Path(template_path)
+    resolved_template = Path(template_path).expanduser()
     inspection = inspect_template(resolved_template)
-    resolved_baseline = Path(baseline_path)
+    resolved_baseline = Path(baseline_path).expanduser()
 
     if not force and resolved_baseline.is_file():
         try:
@@ -839,9 +839,9 @@ def verify_cv(
     report_path: Path | str | None = None,
 ) -> VerificationReport:
     """Executa os 5 gates fail-closed, grava `verification_report.json` e promove o PDF."""
-    resolved_tex = Path(tex_path)
-    resolved_template = Path(template_path)
-    resolved_baseline = Path(baseline_path)
+    resolved_tex = Path(tex_path).expanduser()
+    resolved_template = Path(template_path).expanduser()
+    resolved_baseline = Path(baseline_path).expanduser()
 
     baseline = ensure_baseline(
         template_path=resolved_template,
@@ -896,7 +896,7 @@ def verify_cv(
         all_passed = passed_count == len(gates)
 
         if all_passed and output_pdf_path is not None and tmp_pdf is not None:
-            target_pdf = Path(output_pdf_path)
+            target_pdf = Path(output_pdf_path).expanduser()
             if target_pdf.resolve().parent == resolved_template.resolve().parent:
                 raise ValueError("É proibido gravar PDFs dentro de 'templates/'.")
             target_pdf.parent.mkdir(parents=True, exist_ok=True)
@@ -931,7 +931,7 @@ def verify_cv(
     )
 
     if report_path is not None:
-        target_report = Path(report_path)
+        target_report = Path(report_path).expanduser()
         target_report.parent.mkdir(parents=True, exist_ok=True)
         target_report.write_text(
             json.dumps(report.to_json_dict(), ensure_ascii=False, indent=2) + "\n",

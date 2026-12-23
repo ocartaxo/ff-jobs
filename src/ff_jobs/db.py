@@ -157,7 +157,7 @@ class JobRepository:
             self._keepalive_conn = self._open_connection()
             self.db_path: Path | None = None
         else:
-            resolved = Path(db_path)
+            resolved = Path(db_path).expanduser()
             resolved.parent.mkdir(parents=True, exist_ok=True)
             self._db_target = str(resolved)
             self.db_path = resolved
