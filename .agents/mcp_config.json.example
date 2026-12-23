@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "rebase-jobs": {
+      "serverUrl": "https://rebasedev.com.br/mcp",
+      "headers": {
+        "Authorization": "Bearer rbj_NzM.R3NOWDk3cXhIbzQzRTVha0dMU0xXQTFnTzVjcEh3ZE1KY09oLS1kdTMzODE5MDYwNDg"
+      }
+    }
+  }
+}

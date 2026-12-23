@@ -1,0 +1,198 @@
+% ==============================================================================
+% TEMPLATE BASE DE CURRÍCULO PROFISSIONAL (SINGLE-PAGE / ATS-FRIENDLY)
+% ==============================================================================
+% Guia rápido de uso:
+% 1. Substitua os campos entre colchetes [ ... ] pelos dados do candidato/vaga.
+% 2. Para currículos em inglês, altere "portuguese" para "english" na linha do
+%    pacote babel (mantendo ambos em \babelprovide).
+% 3. Use os comandos estruturais abaixo para manter o design consistente:
+%    - \cvheader{Nome}{Contatos}
+%    - \cvsection{Título da Seção}
+%    - \cvjob{Cargo}{Empresa}{Local/Modelo}{Período}
+%    - \begin{cvitemize} ... \end{cvitemize}
+%    - \cveducation{Curso/Grau}{Instituição}{Período/Previsão}{Detalhes opcionais}
+%    - \cvproject{Nome}{Descrição}{URL opcional}{Rótulo do link}
+%    - \cvsep (separador visual "|") e \cvlink{URL}{Texto}
+% ==============================================================================
+
+\documentclass[10pt, a4paper]{article}
+
+% --- UNIVERSAL PREAMBLE BLOCK ---
+% Margens calibradas do layout original para máximo aproveitamento em 1 página A4
+\usepackage[a4paper, top=0.95cm, bottom=0.95cm, left=1.25cm, right=1.25cm]{geometry}
+\usepackage{fontspec}
+
+% Idioma principal (altere para [english, ...] caso o currículo seja em inglês)
+\usepackage[portuguese, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{portuguese}
+\babelprovide[import, onchar=ids fonts]{english}
+
+% Fonte principal sem serifa (Noto Sans no slot rm, idêntica ao original)
+\babelfont{rm}{Noto Sans}
+
+% --- PACOTES ESSENCIAIS ---
+\usepackage{enumitem}
+\setlist[itemize]{label=-} % Garante fallback seguro para listas padrão fora do cvitemize
+\usepackage{xcolor}
+% hyperref deve ser sempre o último pacote carregado
+\usepackage[hidelinks]{hyperref}
+
+% --- IDENTIDADE VISUAL & DESIGN TOKENS ---
+% Paleta executiva de alto contraste preservada do documento original
+\definecolor{PrimaryDark}{HTML}{111827}  % Texto principal, nome e títulos de cargo
+\definecolor{AccentSlate}{HTML}{1E3A5F}  % Títulos de seção e nomes de empresas
+\definecolor{MutedGray}{HTML}{4B5563}    % Metadados, datas, locais, links e detalhes
+\definecolor{RuleGray}{HTML}{CBD5E1}     % Linhas divisórias sutis de seção
+
+% Configuração limpa de página (sem numeração e sem recuo de parágrafo)
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+
+% ==============================================================================
+% COMANDOS ESTRUTURAIS REUTILIZÁVEIS
+% ==============================================================================
+
+% Separador tipográfico padrão (iconografia minimalista preservada)
+\newcommand{\cvsep}{\;\textbar\;}
+
+% Link clicável que herda a cor do contexto atual
+\newcommand{\cvlink}[2]{\href{#1}{#2}}
+
+% Cabeçalho centralizado com nome em destaque e barra de contatos
+% Uso: \cvheader{Nome Completo}{Telefone \cvsep E-mail \cvsep LinkedIn \cvsep GitHub}
+\newcommand{\cvheader}[2]{%
+  \begin{center}
+    {\fontsize{17pt}{20pt}\selectfont\bfseries\color{PrimaryDark}#1}\par
+    \vspace{2.5pt}
+    {\fontsize{8.8pt}{10.5pt}\selectfont\color{MutedGray}#2}
+  \end{center}
+  \vspace{0.5pt}
+}
+
+% Título de seção com linha horizontal divisória sutil
+% Uso: \cvsection{Nome da Seção}
+\newcommand{\cvsection}[1]{%
+  \vspace{5.5pt}%
+  {\fontsize{10pt}{11.5pt}\selectfont\bfseries\color{AccentSlate}#1}\par%
+  \vspace{1.2pt}%
+  {\color{RuleGray}\hrule height 0.6pt}%
+  \vspace{3.8pt}%
+}
+
+% Bloco de cabeçalho de experiência profissional
+% #1 = Cargo | #2 = Empresa/Cliente | #3 = Local/Modelo | #4 = Período
+\newcommand{\cvjob}[4]{%
+  \vspace{1.5pt}%
+  \noindent\textbf{\color{PrimaryDark}#1} \hfill {\color{MutedGray}\textbf{#4}}\par%
+  \vspace{0.4pt}%
+  \noindent{\color{AccentSlate}\textit{#2}} \hfill {\color{MutedGray}\textit{#3}}\par%
+  \vspace{1.5pt}%
+}
+
+% Ambiente de lista compacta com marcador circular (\textbullet) e ritmo visual original
+\newenvironment{cvitemize}{%
+  \begin{itemize}[leftmargin=1.1em, itemsep=1.4pt, parsep=0pt, topsep=0.8pt, partopsep=0pt, label=\textbullet]%
+}{%
+  \end{itemize}%
+  \vspace{2.5pt}%
+}
+
+% Bloco de formação acadêmica com linha opcional para disciplinas ou destaques
+% #1 = Grau/Curso | #2 = Instituição | #3 = Período/Previsão | #4 = Disciplinas/Detalhes (pode ficar vazio {})
+\newcommand{\cveducation}[4]{%
+  \noindent\textbf{\color{PrimaryDark}#1} -- #2 \hfill {\color{MutedGray}\textbf{#3}}\par%
+  \if\relax\detokenize{#4}\relax%
+    \vspace{1.5pt}%
+  \else%
+    \vspace{1.2pt}%
+    {\color{MutedGray}\fontsize{8.25pt}{10.2pt}\selectfont #4}\par%
+    \vspace{1.5pt}%
+  \fi%
+}
+
+% Item padronizado para a seção de projetos (usar dentro de cvitemize)
+% #1 = Nome do Projeto | #2 = Descrição concisa | #3 = URL (opcional) | #4 = Rótulo do link (ex.: GitHub, Demo)
+\newcommand{\cvproject}[4]{%
+  \item \textbf{#1:} #2%
+  \if\relax\detokenize{#3}\relax%
+  \else%
+    \ \href{#3}{{\color{MutedGray}(#4)}}%
+  \fi%
+}
+
+% ==============================================================================
+% CORPO DO DOCUMENTO
+% ==============================================================================
+\begin{document}
+
+% Tipografia calibrada do corpo para preservar o layout de página única com alta legibilidade
+\fontsize{8.75pt}{10.75pt}\selectfont
+\color{PrimaryDark}
+
+% --- CABEÇALHO / CONTATO ---
+% Dica: adicione ou remova itens usando \cvsep entre eles
+\cvheader{[Nome Completo do Candidato]}{%
+  [+55 DD 99999-9999] \cvsep
+  \cvlink{mailto:email@exemplo.com}{[email@exemplo.com]} \cvsep
+  \cvlink{https://linkedin.com/in/seu-perfil}{LinkedIn} \cvsep
+  \cvlink{https://github.com/seu-usuario}{GitHub}%
+}
+
+% --- RESUMO PROFISSIONAL ---
+% Dica: 3 a 5 linhas destacando senioridade, domínio técnico principal, impacto e palavras-chave da vaga em negrito (\textbf{...}).
+\cvsection{Resumo Profissional}
+[Cargo Alvo / Especialidade] com [X]+ anos de experiência projetando, escalando e operando \textbf{[competência principal 1]}, \textbf{[competência principal 2]} e \textbf{[competência principal 3]} utilizando \textbf{[Tecnologia Principal 1]}, \textbf{[Tecnologia Principal 2]} e \textbf{[Plataforma/Nuvem]}. Histórico sólido em \textbf{[área de domínio relevante]}, \textbf{[arquitetura ou metodologia-chave]}, modelagem de dados (\textbf{[Bancos de Dados]}) e \textbf{[práticas de infraestrutura ou observabilidade]}. Foco em \textbf{[diferencial profissional 1]}, qualidade de software, documentação técnica e entregas orientadas a resultados de negócio.
+
+% --- HABILIDADES ---
+% Dica: agrupe por afinidade (Linguagens/Frameworks, Cloud/Infra, Dados/Observabilidade, Práticas/Idiomas) e destaque em negrito as mais relevantes para a vaga.
+\cvsection{Habilidades}
+\begin{cvitemize}
+  \item \textbf{[Linguagem Principal]} \cvsep \textbf{[Framework Principal]} \cvsep \textbf{[Linguagem Secundária]} \cvsep \textbf{[Segurança / Protocolos]} \cvsep \textbf{[APIs / Padrões]} \cvsep [Tecnologia Complementar 1] \cvsep [Tecnologia Complementar 2]
+  \item \textbf{[Provedor Cloud (Serviços-chave)]} \cvsep \textbf{[Orquestração / Containers]} \cvsep \textbf{[Infraestrutura como Código]} \cvsep \textbf{[Mensageria / Streaming]} \cvsep \textbf{[Arquitetura]}
+  \item \textbf{[Banco Relacional Principal]} \cvsep \textbf{[Cache / NoSQL]} \cvsep \textbf{[Observabilidade / Monitoramento]} \cvsep [Outro Banco de Dados 1] \cvsep [Outro Banco de Dados 2]
+  \item \textbf{[IA / Ferramentas de Produtividade]} \cvsep \textbf{[CI/CD]} \cvsep \textbf{[Testes Automatizados]} \cvsep \textbf{[Princípios de Engenharia]} \cvsep \textbf{[Idioma 1 (Nível)]} \cvsep [Idioma 2 (Nível)]
+\end{cvitemize}
+
+% --- EXPERIÊNCIA PROFISSIONAL ---
+% Dica: ordene da mais recente para a mais antiga. Use verbos de ação + contexto + impacto mensurável (%, R$, volume) + tecnologias.
+\cvsection{Experiência Profissional}
+
+\cvjob{[Cargo Atual ou Mais Recente]}{[Nome da Empresa] \cvsep [Cliente/Unidade (opcional)]}{[Remoto / Cidade, UF]}{[Mês AAAA -- Mês AAAA ou Atual]}
+\begin{cvitemize}
+  \item Desenvolveu e escalou \textbf{[sistema ou iniciativa principal]} para [contexto de negócio], gerando \textbf{[resultado mensurável, ex.: aumento de X\% ou receita de R\$ Y]} com uso de \textbf{[Tecnologia 1]}, \textbf{[Tecnologia 2]} e \textbf{[Tecnologia 3]}.
+  \item Estruturou e ampliou a cobertura de \textbf{[testes automatizados / observabilidade / CI/CD]}, alcançando \textbf{[métrica de qualidade, ex.: X\% de cobertura]} utilizando \textbf{[Ferramenta 1]}, \textbf{[Ferramenta 2]} e \textbf{[Ferramenta 3]}.
+  \item Liderou refinamentos técnicos e automatizou rotinas operacionais, reduzindo [gargalo ou esforço manual] com \textbf{[Tecnologia/Prática]}.
+\end{cvitemize}
+
+\cvjob{[Cargo Anterior 1]}{[Nome da Empresa]}{[Remoto / Cidade, UF]}{[Mês AAAA -- Mês AAAA]}
+\begin{cvitemize}
+  \item Implementou fluxos críticos de \textbf{[funcionalidade ou domínio técnico]} utilizando \textbf{[Tecnologia 1]} e \textbf{[Tecnologia 2]}.
+  \item Atuou na modernização de sistemas legados e \textbf{[orquestração / otimização de performance]} com \textbf{[Ferramenta 1]} e \textbf{[Ferramenta 2]}.
+  \item Desenvolveu e manteve \textbf{[serviços ou aplicações]} garantindo alta disponibilidade e qualidade de código por meio de \textbf{[prática de testes ou revisão]}.
+\end{cvitemize}
+
+\cvjob{[Cargo Anterior 2]}{[Nome da Empresa] \cvsep [Cliente (opcional)]}{[Remoto / Cidade, UF]}{[Mês AAAA -- Mês AAAA]}
+\begin{cvitemize}
+  \item Projetou e construiu \textbf{[arquitetura ou serviço-chave]} em \textbf{[Tecnologia Principal]}, reduzindo [latência/tamanho de payload/custo] em \textbf{[X\%]}.
+  \item Criou integrações \textbf{[assíncronas / orientadas a eventos]} utilizando \textbf{[Serviço 1]}, \textbf{[Serviço 2]} e \textbf{[Serviço 3]} para comunicação resiliente entre sistemas.
+  \item Conduziu refatorações contínuas aplicando princípios \textbf{[SOLID / Clean Architecture]}, elevando a manutenibilidade e testabilidade da base de código.
+\end{cvitemize}
+
+% --- FORMAÇÃO ACADÊMICA ---
+% Dica: deixe o 4º argumento vazio {} caso não queira exibir a lista de disciplinas ou destaques.
+\cvsection{Formação Acadêmica}
+\cveducation{[Grau e Nome do Curso (ex.: Bacharelado em Ciência da Computação)]}{[Nome da Instituição (Sigla)]}{[AAAA -- AAAA ou Prev. MM/AAAA]}{%
+  [Disciplina Relevante 1], [Disciplina Relevante 2], [Disciplina Relevante 3], [Disciplina Relevante 4], [Disciplina Relevante 5], [Disciplina Relevante 6], [Disciplina Relevante 7], [Disciplina Relevante 8].%
+}
+
+% --- PROJETOS ---
+% Dica: mantenha descrições em 1 linha destacando o problema resolvido, arquitetura e stack. Deixe a URL vazia {} se o projeto for privado.
+\cvsection{Projetos}
+\begin{cvitemize}
+  \cvproject{[Nome do Projeto 1]}{[Descrição breve do objetivo] em \textbf{[Stack Principal]} com \textbf{[recurso técnico 1]}, \textbf{[recurso técnico 2]} e \textbf{[integração ou serviço]}.}{https://github.com/seu-usuario/projeto-1}{GitHub}
+  \cvproject{[Nome do Projeto 2]}{[Arquitetura ou tipo de sistema] com foco em \textbf{[padrão técnico 1]} e \textbf{[padrão técnico 2]}.}{https://github.com/seu-usuario/projeto-2}{GitHub}
+  \cvproject{[Nome do Projeto 3]}{[Resumo do diferencial do projeto] construído em \textbf{[Tecnologia Principal]}.}{https://github.com/seu-usuario/projeto-3}{GitHub}
+\end{cvitemize}
+
+\end{document}
