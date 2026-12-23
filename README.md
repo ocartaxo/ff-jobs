@@ -1,7 +1,6 @@
 <div align="center">
 
 <!-- TODO: adicione o logo oficial em docs/assets/logo.png (sugerido: 200x200px PNG/SVG ou banner 1200x300px) -->
-<img src="docs/assets/logo.png" alt="Logo do FF-Jobs — Pipeline CLI Determinístico e Fail-Closed para Triagem de Vagas e Currículos LaTeX/PDF (sugerido: 200x200px)" width="120" />
 
 # FF-Jobs — Triagem Determinística e Currículos LaTeX/PDF Fail-Closed
 
