@@ -645,6 +645,10 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         # Verifica compactação do prompt (metadados inúteis omitidos)
         user_text = body["contents"][0]["parts"][0]["text"]
         assert "campo_inutil_do_catalogo" not in user_text
+        if "gemma" not in request.url.path:
+            assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+        else:
+            assert "thinkingConfig" not in body["generationConfig"]
 
         if request.url.path in (
             "/v1beta/models/gemini-4-neon:generateContent",
@@ -924,9 +928,55 @@ def test_ollama_local_and_private_cloud_structured_outputs_and_model_discovery()
         assert spec_cloud.detected_language == "pt"
         assert captured_auth[-1] == "Bearer private-cloud-token"
 
-    # 4. Sem --model lista os modelos disponíveis no servidor Ollama na mensagem de erro
+    # Sem --model lista os modelos disponíveis no servidor Ollama na mensagem de erro
     with pytest.raises(LLMConfigurationError, match="qwen3:14b, gemma4:12b"):
         create_llm_client_from_env(
             environ={"FF_JOBS_LLM_PROVIDER": "ollama"},
             transport=mock_transport,
         )
+
+
+def test_gemini_read_timeout_retries_and_falls_back_to_next_model_in_chain() -> None:
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Python"],
+            "nice_to_haves": [],
+            "detected_language": "pt",
+        }
+    )
+    called_paths: list[str] = []
+    sleeps: list[float] = []
+
+    def timeout_on_hydrogen_handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(request.url.path)
+        if "gemini-4-neon" in request.url.path or "gemini-4-carbon" in request.url.path:
+            return httpx.Response(429, json={"error": {"message": "limit: 0"}})
+        if "gemini-4-hydrogen" in request.url.path:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": sample_spec_json}]}}]},
+        )
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(timeout_on_hydrogen_handler),
+        sleep_fn=sleeps.append,
+    ) as client:
+        spec = client.extract_job_spec(
+            job_payload={"title": "Senior Python"},
+            evidence_graph=EvidenceGraph(),
+        )
+
+    assert spec.must_haves == ["Python"]
+    # Após 1 retry de timeout em hydrogen, avança para gemini-3.8-flash e fixa nele
+    assert client.model == "gemini-3.8-flash"
+    assert sleeps == [pytest.approx(2.0)]
+    assert called_paths == [
+        "/v1beta/models/gemini-4-neon:generateContent",
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-3.8-flash:generateContent",
+    ]
