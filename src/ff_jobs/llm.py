@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import os
-from collections.abc import Mapping, Sequence
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
@@ -25,7 +27,7 @@ DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-gemma-4",
 )
 
 _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
@@ -37,11 +39,29 @@ _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
     "gemini-hydrogen": "gemini-4-hydrogen",
     "helium": "gemini-helium",
     "gemini-helium": "gemini-helium",
+    "gemma": "gemini-gemma-4",
+    "gemma-4": "gemini-gemma-4",
+    "gemini-gemma-4": "gemini-gemma-4",
 }
+
+_RELEVANT_JOB_KEYS: Final[tuple[str, ...]] = (
+    "slug",
+    "title",
+    "company",
+    "seniority",
+    "location",
+    "work_mode",
+    "hiring_models",
+    "salary",
+    "published_at",
+    "skills_principais",
+    "skills_diferenciais",
+    "skills",
+)
 
 
 def resolve_gemini_model_name(raw_model: str) -> str:
-    """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`)."""
+    """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`, `gemma-4`)."""
     stripped = raw_model.strip().removeprefix("models/")
     return _GEMINI_MODEL_ALIASES.get(stripped.lower(), stripped)
 
@@ -51,7 +71,11 @@ class LLMError(Exception):
 
 
 class LLMConfigurationError(LLMError):
-    """Configuração ou chave de API ausente nas variáveis de ambiente."""
+    """Configuração, modelo inválido ou chave de API ausente/recusada."""
+
+
+class LLMQuotaExceededError(LLMError):
+    """Cota ou rate limit (HTTP 429) esgotado no provedor LLM após retries/fallbacks."""
 
 
 class LLMOutputValidationError(LLMError):
@@ -96,7 +120,6 @@ def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
                     node["required"] = list(props.keys())
             for key, child in list(node.items()):
                 if key == "default":
-                    # Modo strict da OpenAI não permite defaults soltos em subpropriedades
                     node.pop("default", None)
                 else:
                     _enforce_strict(child)
@@ -136,6 +159,44 @@ def to_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
     return resolved if isinstance(resolved, dict) else raw_schema
 
 
+def _compact_job_payload(job_payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Filtra metadados supérfluos do catálogo para reduzir consumo de input tokens."""
+    compact: dict[str, Any] = {}
+    for key in _RELEVANT_JOB_KEYS:
+        val = job_payload.get(key)
+        if val is None or val == "" or val == [] or val == {}:
+            continue
+        if key == "company" and isinstance(val, dict):
+            company_name = val.get("name")
+            if company_name:
+                compact["company"] = company_name
+            continue
+        compact[key] = val
+
+    description = job_payload.get("description") or job_payload.get("description_md")
+    if isinstance(description, str) and description.strip():
+        compact["description"] = description.strip()
+
+    if not compact:
+        return dict(job_payload)
+    return compact
+
+
+def _compact_evidence_items(evidence_graph: EvidenceGraph) -> list[dict[str, Any]]:
+    """Envia apenas `(id, term, source_type, repo)` ao LLM, omitindo ponteiros longos."""
+    items: list[dict[str, Any]] = []
+    for item in evidence_graph.items:
+        entry: dict[str, Any] = {
+            "id": item.id,
+            "term": item.term,
+            "source_type": item.source_type,
+        }
+        if item.repo:
+            entry["repo"] = item.repo
+        items.append(entry)
+    return items
+
+
 def _build_job_spec_prompts(
     job_payload: Mapping[str, Any],
     evidence_graph: EvidenceGraph,
@@ -152,10 +213,11 @@ def _build_job_spec_prompts(
     )
     user_prompt = json.dumps(
         {
-            "job": dict(job_payload),
+            "job": _compact_job_payload(job_payload),
             "candidate_verified_terms": known_terms,
         },
         ensure_ascii=False,
+        separators=(",", ":"),
     )
     return system_prompt, user_prompt
 
@@ -174,17 +236,17 @@ def _build_cv_synthesis_prompts(
         "Você NUNCA escreve comandos LaTeX (como \\textbf, \\item ou %). Produza apenas texto "
         "puro dentro do JSON estrito CVData obedecendo:\n"
         "1. Todo skill, bullet e projeto DEVE referenciar um 'evidence_ref' existente em "
-        "evidence_graph.items.\n"
-        "2. É estritamente PROIBIDO citar qualquer tecnologia ausente de evidence_graph.items; "
+        "evidence_graph_items.\n"
+        "2. É estritamente PROIBIDO citar qualquer tecnologia ausente de evidence_graph_items; "
         "registre requisitos sem evidência em 'unsupported_requirements'.\n"
         "3. Máximo de 3 experiências e 3 projetos, cabendo em 1 página A4.\n"
         "4. Cada project.summary deve ter NO MÁXIMO 150 caracteres em uma única linha.\n"
         "5. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
     )
     payload: dict[str, Any] = {
-        "job": dict(job_payload),
+        "job": _compact_job_payload(job_payload),
         "job_spec": job_spec.model_dump(mode="json"),
-        "evidence_graph_items": [item.model_dump(mode="json") for item in evidence_graph.items],
+        "evidence_graph_items": _compact_evidence_items(evidence_graph),
         "candidate_context": dict(candidate_context or {}),
     }
     if gate_errors:
@@ -197,7 +259,60 @@ def _build_cv_synthesis_prompts(
     if previous_cv_data is not None:
         payload["previous_cv_data"] = previous_cv_data.model_dump(mode="json")
 
-    return system_prompt, json.dumps(payload, ensure_ascii=False)
+    return system_prompt, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_unrecoverable_model_quota_429(response: httpx.Response) -> bool:
+    """Detecta 429 de cota zero no modelo (`limit: 0`) ou esgotamento diário/faturamento."""
+    text = response.text
+    if re.search(r"limit:\s*0\b", text, flags=re.IGNORECASE):
+        return True
+    if re.search(
+        r"(?:PerDay|per_day|insufficient_quota|billing_not_active)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _parse_llm_retry_delay_seconds(
+    response: httpx.Response,
+    attempt: int,
+    max_backoff_seconds: float,
+) -> float:
+    """Extrai espera de `Retry-After` ou `RetryInfo.retryDelay` do Gemini com teto seguro."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return min(max(0.0, float(retry_after.strip())), max_backoff_seconds)
+        except ValueError:
+            pass
+
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and isinstance(item.get("retryDelay"), str):
+                        raw_delay = item["retryDelay"].strip().rstrip("s")
+                        try:
+                            return min(max(0.0, float(raw_delay)), max_backoff_seconds)
+                        except ValueError:
+                            pass
+            msg = str(err_obj.get("message") or "")
+            retry_in_match = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", msg, re.IGNORECASE)
+            if retry_in_match:
+                return min(max(0.0, float(retry_in_match.group(1))), max_backoff_seconds)
+
+    fallback = float(2 ** (attempt + 1))
+    return min(fallback, max_backoff_seconds)
 
 
 class StructuredHTTPLLMClient:
@@ -213,6 +328,9 @@ class StructuredHTTPLLMClient:
         timeout: float | httpx.Timeout = 60.0,
         temperature: float = 0.0,
         transport: httpx.BaseTransport | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        max_retries_429: int = 2,
+        max_backoff_seconds: float = 45.0,
     ) -> None:
         clean_key = api_key.strip()
         if not clean_key:
@@ -221,6 +339,9 @@ class StructuredHTTPLLMClient:
         self.provider: Literal["openai", "gemini"] = provider
         self._api_key = clean_key
         self.temperature = temperature
+        self._sleep_fn = sleep_fn
+        self._max_retries_429 = max(0, max_retries_429)
+        self._max_backoff_seconds = max(0.1, max_backoff_seconds)
 
         self._explicit_model = bool(model and model.strip())
         if provider == "openai":
@@ -259,6 +380,22 @@ class StructuredHTTPLLMClient:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    def _post_with_retry_429(
+        self,
+        path: str,
+        json_body: Mapping[str, Any],
+    ) -> httpx.Response:
+        attempt = 0
+        while True:
+            resp = self._client.post(path, json=json_body)
+            if resp.status_code != 429:
+                return resp
+            if _is_unrecoverable_model_quota_429(resp) or attempt >= self._max_retries_429:
+                return resp
+            delay = _parse_llm_retry_delay_seconds(resp, attempt, self._max_backoff_seconds)
+            attempt += 1
+            self._sleep_fn(delay)
+
     def _call_structured(
         self,
         *,
@@ -286,16 +423,21 @@ class StructuredHTTPLLMClient:
                     },
                 },
             }
-            response = self._client.post("/chat/completions", json=request_body)
+            response = self._post_with_retry_429("/chat/completions", request_body)
+            if response.status_code == 429:
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no provedor OpenAI-compatível (429, "
+                    f"model={self.model!r}): {response.text[:1200]}"
+                )
             if response.status_code in (401, 403, 404):
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor "
-                    f"OpenAI-compatível (model={self.model!r}): {response.text[:400]}"
+                    f"OpenAI-compatível (model={self.model!r}): {response.text[:1200]}"
                 )
             if response.status_code >= 400:
                 raise LLMError(
                     f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
-                    f"{response.text[:400]}"
+                    f"{response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -305,7 +447,6 @@ class StructuredHTTPLLMClient:
                     f"Resposta sem choices[0].message.content do provedor LLM: {data!r}"
                 ) from exc
         else:
-            # Gemini REST v1beta generateContent com responseMimeType + responseJsonSchema
             gemini_schema = to_gemini_json_schema(model_cls)
             request_body = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -323,28 +464,37 @@ class StructuredHTTPLLMClient:
                     *(m for m in DEFAULT_GEMINI_FALLBACK_MODELS if m != self.model),
                 )
             )
-            response: httpx.Response | None = None
+            response = None
+            tried_models: list[str] = []
             for candidate_model in candidate_models:
-                resp = self._client.post(
+                tried_models.append(candidate_model)
+                resp = self._post_with_retry_429(
                     f"/models/{candidate_model}:generateContent",
-                    json=request_body,
+                    request_body,
                 )
                 response = resp
-                if resp.status_code == 404 and not self._explicit_model:
+                if resp.status_code in (404, 429) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
             assert response is not None
+            if response.status_code == 429:
+                models_info = ", ".join(tried_models)
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no provedor Gemini (429; modelos tentados: "
+                    f"[{models_info}]): {response.text[:1200]}"
+                )
             if response.status_code in (401, 403, 404):
+                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor Gemini "
-                    f"(model={self.model!r}; ajuste FF_JOBS_LLM_MODEL se necessário): "
-                    f"{response.text[:400]}"
+                    f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
+                    f"{response.text[:1200]}"
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:400]}"
+                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -415,6 +565,7 @@ def create_llm_client_from_env(
     *,
     environ: Mapping[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> StructuredHTTPLLMClient:
     """Instancia `StructuredHTTPLLMClient` lendo segredos exclusivamente do ambiente."""
     env = environ if environ is not None else os.environ
@@ -461,4 +612,5 @@ def create_llm_client_from_env(
         model=model,
         base_url=base_url,
         transport=transport,
+        sleep_fn=sleep_fn,
     )

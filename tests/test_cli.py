@@ -15,7 +15,9 @@ from typer.testing import CliRunner
 from ff_jobs.cli import create_app
 from ff_jobs.db import JobRepository, JobStatus
 from ff_jobs.llm import (
+    DEFAULT_GEMINI_FALLBACK_MODELS,
     LLMConfigurationError,
+    LLMQuotaExceededError,
     StructuredHTTPLLMClient,
     create_llm_client_from_env,
 )
@@ -619,16 +621,57 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         assert spec.must_haves == ["Python"]
         assert spec.detected_language == "en"
 
+    assert DEFAULT_GEMINI_FALLBACK_MODELS == (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-gemma-4",
+    )
+
     seen_gemini_paths: list[str] = []
+    recorded_sleeps: list[float] = []
+    hydrogen_calls = 0
 
     def gemini_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal hydrogen_calls
         seen_gemini_paths.append(request.url.path)
         assert request.headers["x-goog-api-key"] == "gem-test"
         body = json.loads(request.content.decode("utf-8"))
         assert "$defs" not in json.dumps(body["generationConfig"]["responseJsonSchema"])
-        if request.url.path == "/v1beta/models/gemini-4-neon:generateContent":
-            # Simula conta sem acesso ao Neon fazendo fallback automático para Carbon
-            return httpx.Response(404, json={"error": {"code": 404, "status": "NOT_FOUND"}})
+
+        # Verifica compactação do prompt (metadados inúteis omitidos)
+        user_text = body["contents"][0]["parts"][0]["text"]
+        assert "campo_inutil_do_catalogo" not in user_text
+
+        if request.url.path in (
+            "/v1beta/models/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-carbon:generateContent",
+        ):
+            # Simula 429 Free Tier com limit: 0 (avança sem sleep para o próximo da cadeia)
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded for metric: free_tier_input_token, limit: 0",
+                    }
+                },
+            )
+        if request.url.path == "/v1beta/models/gemini-4-hydrogen:generateContent":
+            hydrogen_calls += 1
+            if hydrogen_calls == 1:
+                # Simula 429 transitório com retryDelay explícito de 3.5s
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "code": 429,
+                            "message": "Rate limit reached. Please retry in 3.5s.",
+                            "details": [{"retryDelay": "3.5s"}],
+                        }
+                    },
+                )
         return httpx.Response(
             200,
             json={
@@ -645,40 +688,132 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
             },
         )
 
-    # Alias curto 'carbon' resolve para gemini-4-carbon diretamente
+    # Alias curto 'gemma-4' resolve diretamente para gemini-gemma-4
     with create_llm_client_from_env(
         environ={
             "FF_JOBS_LLM_PROVIDER": "gemini",
             "GEMINI_API_KEY": "gem-test",
-            "FF_JOBS_LLM_MODEL": "carbon",
+            "FF_JOBS_LLM_MODEL": "gemma-4",
         },
         transport=httpx.MockTransport(gemini_handler),
-    ) as carbon_client:
-        assert carbon_client.model == "gemini-4-carbon"
-        spec2 = carbon_client.extract_job_spec(
-            job_payload={"title": "Python Eng"},
+        sleep_fn=recorded_sleeps.append,
+    ) as gemma_client:
+        assert gemma_client.model == "gemini-gemma-4"
+        spec2 = gemma_client.extract_job_spec(
+            job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec2.nice_to_haves == ["Docker"]
-        assert seen_gemini_paths[-1] == "/v1beta/models/gemini-4-carbon:generateContent"
+        assert seen_gemini_paths[-1] == "/v1beta/models/gemini-gemma-4:generateContent"
 
-    # Sem FF_JOBS_LLM_MODEL: inicia em gemini-4-neon e faz fallback automático em 404 para carbon
+    # Sem FF_JOBS_LLM_MODEL:
+    # neon (429 limit:0 -> 0 sleep) -> carbon (429 limit:0 -> 0 sleep)
+    # -> hydrogen (429 transitório -> sleep 3.5s -> 200 OK e fixa modelo em hydrogen)
     seen_gemini_paths.clear()
+    recorded_sleeps.clear()
     with create_llm_client_from_env(
         environ={"GEMINI_API_KEY": "gem-test"},
         transport=httpx.MockTransport(gemini_handler),
+        sleep_fn=recorded_sleeps.append,
     ) as default_gemini:
         assert default_gemini.model == "gemini-4-neon"
         spec3 = default_gemini.extract_job_spec(
-            job_payload={"title": "Python Eng"},
+            job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec3.must_haves == ["Python"]
-        assert default_gemini.model == "gemini-4-carbon"
+        assert default_gemini.model == "gemini-4-hydrogen"
+        assert recorded_sleeps == [pytest.approx(3.5)]
         assert seen_gemini_paths == [
             "/v1beta/models/gemini-4-neon:generateContent",
             "/v1beta/models/gemini-4-carbon:generateContent",
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
         ]
+
+    # Quando todos os modelos da cadeia estão com cota esgotada -> LLMQuotaExceededError
+    def all_exhausted_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"code": 429, "message": "Quota exceeded, limit: 0"}},
+        )
+
+    exhausted_paths: list[str] = []
+
+    def tracking_exhausted(request: httpx.Request) -> httpx.Response:
+        exhausted_paths.append(request.url.path)
+        return all_exhausted_handler(request)
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(tracking_exhausted),
+        sleep_fn=lambda _: None,
+    ) as exhausted_client:
+        with pytest.raises(LLMQuotaExceededError, match="gemini-gemma-4"):
+            exhausted_client.extract_job_spec(
+                job_payload={"title": "Python Eng"},
+                evidence_graph=EvidenceGraph(),
+            )
+    assert exhausted_paths == [
+        "/v1beta/models/gemini-4-neon:generateContent",
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-3.8-flash:generateContent",
+        "/v1beta/models/gemini-gemma-4:generateContent",
+    ]
 
     with pytest.raises(LLMConfigurationError):
         create_llm_client_from_env(environ={})
+
+
+def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "jobs.db"
+    repository = JobRepository(db_file)
+    repository.upsert_new_job("job-a", "Acme", "Eng A", "https://acme.test/a")
+    repository.upsert_new_job("job-b", "Acme", "Eng B", "https://acme.test/b")
+
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("min_must_have_score: 0.6\n", encoding="utf-8")
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f'git_author: "dev@test.com"\nrepos: []\ntemplate_path: "{TEMPLATE_PATH.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    evidence_file = tmp_path / "evidence.json"
+    evidence_file.write_text(EvidenceGraph().model_dump_json(), encoding="utf-8")
+
+    class QuotaExhaustedLLM:
+        def extract_job_spec(
+            self,
+            *,
+            job_payload: Mapping[str, Any],
+            evidence_graph: EvidenceGraph,
+        ) -> JobSpec:
+            raise LLMQuotaExceededError("Cota 429 esgotada em toda a cadeia")
+
+        def synthesize_cv(self, **kwargs: Any) -> CVData:
+            raise AssertionError("Não deveria sintetizar CV após 429")
+
+    cli_app = create_app(llm_factory=lambda: QuotaExhaustedLLM())
+    res = CliRunner().invoke(
+        cli_app,
+        ["build", "--limit", "5"],
+        env={
+            "FF_JOBS_DB_PATH": str(db_file),
+            "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+            "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+            "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+            "FF_JOBS_OUTPUT_DIR": str(tmp_path / "output"),
+        },
+    )
+    assert res.exit_code == 1
+    assert "429" in res.output
+
+    # Nenhuma vaga teve attempts incrementado por erro global de cota
+    for slug in ("job-a", "job-b"):
+        rec = repository.get_job(slug)
+        assert rec is not None
+        assert rec.attempts == 0
+        assert rec.last_error is None
