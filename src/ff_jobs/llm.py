@@ -22,7 +22,10 @@ DEFAULT_GEMINI_BASE_URL: Final[str] = "https://generativelanguage.googleapis.com
 DEFAULT_OLLAMA_BASE_URL: Final[str] = "http://localhost:11434"
 DEFAULT_OPENAI_MODEL: Final[str] = "gpt-4o-mini"
 DEFAULT_GEMINI_MODEL: Final[str] = "gemini-4-neon"
+DEFAULT_LLM_READ_TIMEOUT: Final[float] = 180.0
+DEFAULT_LLM_CONNECT_TIMEOUT: Final[float] = 15.0
 DEFAULT_OLLAMA_TIMEOUT: Final[float] = 180.0
+DEFAULT_GEMINI_THINKING_LEVEL: Final[str] = "LOW"
 
 ProviderName = Literal["openai", "gemini", "ollama"]
 
@@ -388,9 +391,11 @@ class StructuredHTTPLLMClient:
         base_url: str | None = None,
         timeout: float | httpx.Timeout | None = None,
         temperature: float = 0.0,
+        thinking_level: str | None = DEFAULT_GEMINI_THINKING_LEVEL,
         transport: httpx.BaseTransport | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         max_retries_429: int = 2,
+        max_retries_timeout: int = 1,
         max_backoff_seconds: float = 45.0,
     ) -> None:
         clean_key = (api_key or "").strip()
@@ -402,15 +407,27 @@ class StructuredHTTPLLMClient:
         self.provider: ProviderName = provider
         self._api_key = clean_key
         self.temperature = temperature
+        cleaned_thinking = (thinking_level or "").strip().upper()
+        self.thinking_level: str | None = (
+            None if cleaned_thinking in ("", "OFF", "NONE") else cleaned_thinking
+        )
         self._sleep_fn = sleep_fn
         self._max_retries_429 = max(0, max_retries_429)
+        self._max_retries_timeout = max(0, max_retries_timeout)
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
         self._explicit_model = bool(model and model.strip())
+
+        default_http_timeout = httpx.Timeout(
+            DEFAULT_LLM_READ_TIMEOUT,
+            connect=DEFAULT_LLM_CONNECT_TIMEOUT,
+        )
 
         if provider == "openai":
             self.model = (model or DEFAULT_OPENAI_MODEL).strip()
             resolved_base = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
-            resolved_timeout: float | httpx.Timeout = 60.0 if timeout is None else timeout
+            resolved_timeout: float | httpx.Timeout = (
+                default_http_timeout if timeout is None else timeout
+            )
             headers = {
                 "Authorization": f"Bearer {clean_key}",
                 "Content-Type": "application/json",
@@ -419,14 +436,18 @@ class StructuredHTTPLLMClient:
             raw_model = (model or DEFAULT_GEMINI_MODEL).strip()
             self.model = resolve_gemini_model_name(raw_model)
             resolved_base = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
-            resolved_timeout = 60.0 if timeout is None else timeout
+            resolved_timeout = default_http_timeout if timeout is None else timeout
             headers = {
                 "x-goog-api-key": clean_key,
                 "Content-Type": "application/json",
             }
         elif provider == "ollama":
             resolved_base = normalize_ollama_base_url(base_url)
-            resolved_timeout = DEFAULT_OLLAMA_TIMEOUT if timeout is None else timeout
+            resolved_timeout = (
+                httpx.Timeout(DEFAULT_OLLAMA_TIMEOUT, connect=DEFAULT_LLM_CONNECT_TIMEOUT)
+                if timeout is None
+                else timeout
+            )
             raw_ollama_model = (model or "").strip()
             if not raw_ollama_model:
                 available = self._discover_ollama_model_names(
@@ -490,21 +511,36 @@ class StructuredHTTPLLMClient:
         path: str,
         json_body: Mapping[str, Any],
     ) -> httpx.Response:
-        attempt = 0
+        attempt_429 = 0
+        attempt_timeout = 0
         while True:
             try:
                 resp = self._client.post(path, json=json_body)
+            except httpx.TimeoutException as exc:
+                if attempt_timeout < self._max_retries_timeout:
+                    attempt_timeout += 1
+                    self._sleep_fn(min(2.0 * attempt_timeout, self._max_backoff_seconds))
+                    continue
+                raise LLMConfigurationError(
+                    f"Timeout ao chamar provedor {self.provider!r} "
+                    f"em {self.base_url}{path}: {exc} "
+                    "(aumente --llm-timeout / FF_JOBS_LLM_TIMEOUT ou troque de modelo)."
+                ) from exc
             except httpx.HTTPError as exc:
                 raise LLMConfigurationError(
-                    f"Falha de conexão/timeout ao chamar provedor {self.provider!r} "
+                    f"Falha de conexão ao chamar provedor {self.provider!r} "
                     f"em {self.base_url}{path}: {exc}"
                 ) from exc
             if resp.status_code != 429:
                 return resp
-            if _is_unrecoverable_model_quota_429(resp) or attempt >= self._max_retries_429:
+            if _is_unrecoverable_model_quota_429(resp) or attempt_429 >= self._max_retries_429:
                 return resp
-            delay = _parse_llm_retry_delay_seconds(resp, attempt, self._max_backoff_seconds)
-            attempt += 1
+            delay = _parse_llm_retry_delay_seconds(
+                resp,
+                attempt_429,
+                self._max_backoff_seconds,
+            )
+            attempt_429 += 1
             self._sleep_fn(delay)
 
     def _call_structured(
@@ -611,13 +647,9 @@ class StructuredHTTPLLMClient:
                 )
         else:
             gemini_schema = to_gemini_json_schema(model_cls)
-            request_body = {
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "responseJsonSchema": gemini_schema,
-                },
+            base_gen_config: dict[str, Any] = {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": gemini_schema,
             }
             candidate_models: tuple[str, ...] = (
                 (self.model,)
@@ -629,19 +661,53 @@ class StructuredHTTPLLMClient:
             )
             response = None
             tried_models: list[str] = []
+            last_timeout_err: LLMConfigurationError | None = None
+
             for candidate_model in candidate_models:
                 tried_models.append(candidate_model)
-                resp = self._post_with_retry_429(
-                    f"/models/{candidate_model}:generateContent",
-                    request_body,
-                )
+                gen_config = dict(base_gen_config)
+                if self.thinking_level and "gemma" not in candidate_model.lower():
+                    gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+
+                request_body = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": gen_config,
+                }
+                model_path = f"/models/{candidate_model}:generateContent"
+                try:
+                    resp = self._post_with_retry_429(model_path, request_body)
+                except LLMConfigurationError as exc:
+                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        last_timeout_err = exc
+                        continue
+                    raise
+
+                # Se um modelo não suportar thinkingConfig (HTTP 400), reenvia sem thinkingConfig
+                if (
+                    resp.status_code == 400
+                    and "thinkingConfig" in gen_config
+                    and "thinking" in resp.text.lower()
+                ):
+                    fallback_body = {
+                        **request_body,
+                        "generationConfig": dict(base_gen_config),
+                    }
+                    resp = self._post_with_retry_429(model_path, fallback_body)
+
                 response = resp
-                if resp.status_code in (404, 429) and not self._explicit_model:
+                if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
-            assert response is not None
+            if response is None:
+                if last_timeout_err is not None:
+                    models_info = ", ".join(tried_models)
+                    raise LLMConfigurationError(
+                        f"Timeout em toda a cadeia Gemini ([{models_info}]): {last_timeout_err}"
+                    ) from last_timeout_err
+                raise LLMConfigurationError("Nenhuma resposta obtida do provedor Gemini.")
             if response.status_code == 429:
                 models_info = ", ".join(tried_models)
                 raise LLMQuotaExceededError(
@@ -730,6 +796,7 @@ def create_llm_client_from_env(
     provider_override: str | None = None,
     model_override: str | None = None,
     base_url_override: str | None = None,
+    timeout_override: float | None = None,
     transport: httpx.BaseTransport | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> StructuredHTTPLLMClient:
@@ -759,14 +826,18 @@ def create_llm_client_from_env(
     provider: ProviderName = raw_provider  # type: ignore[assignment]
 
     raw_timeout = env.get("FF_JOBS_LLM_TIMEOUT", "").strip()
-    timeout_val: float | None = None
-    if raw_timeout:
+    timeout_val: float | None = timeout_override
+    if timeout_val is None and raw_timeout:
         try:
             timeout_val = float(raw_timeout)
         except ValueError as exc:
             raise LLMConfigurationError(
                 f"FF_JOBS_LLM_TIMEOUT inválido: {raw_timeout!r} (esperado número em segundos)."
             ) from exc
+
+    thinking_level = (
+        env.get("FF_JOBS_LLM_THINKING_LEVEL", "").strip() or DEFAULT_GEMINI_THINKING_LEVEL
+    )
 
     model = (
         model_override.strip()
@@ -821,6 +892,7 @@ def create_llm_client_from_env(
         model=model,
         base_url=base_url,
         timeout=timeout_val,
+        thinking_level=thinking_level,
         transport=transport,
         sleep_fn=sleep_fn,
     )

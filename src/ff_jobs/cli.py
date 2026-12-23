@@ -341,6 +341,14 @@ def create_app(
                 ),
             ),
         ] = None,
+        llm_timeout: Annotated[
+            float | None,
+            typer.Option(
+                "--llm-timeout",
+                min=5.0,
+                help="Timeout de leitura HTTP do LLM em segundos (padrão: 180s).",
+            ),
+        ] = None,
         sources_config: Annotated[
             Path,
             typer.Option("--sources-config", envvar="FF_JOBS_SOURCES_CONFIG"),
@@ -403,6 +411,7 @@ def create_app(
                         provider_override=provider,
                         model_override=model,
                         base_url_override=llm_base_url,
+                        timeout_override=llm_timeout,
                     )
                 )
                 if llm_factory is None

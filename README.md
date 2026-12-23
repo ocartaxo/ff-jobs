@@ -392,7 +392,8 @@ O `ff-jobs` resolve parâmetros seguindo três regras determinísticas de preced
 | `FF_JOBS_LLM_MODEL` | `--model` (`build`) | `gemini-4-neon` / `gpt-4o-mini` | Nome do modelo (ou apelido Gemini: `neon`, `carbon`, `hydrogen`, `helium`, `gemma-4`). Obrigatório no Ollama. |
 | `FF_JOBS_LLM_BASE_URL` | `--llm-base-url` (`build`, `models`) | URL oficial do provedor | Sobrepõe o endpoint HTTP base (`https://api.openai.com/v1`, `v1beta` do Gemini ou host Ollama). |
 | `FF_JOBS_LLM_API_KEY` | — | `None` | Chave de API prioritária que sobrepõe `OPENAI_API_KEY`, `GEMINI_API_KEY` ou `OLLAMA_API_KEY`. |
-| `FF_JOBS_LLM_TIMEOUT` | — | `60.0` (`180.0` no Ollama) | *Timeout* HTTP em segundos para chamadas de extração e síntese no provedor LLM. |
+| `FF_JOBS_LLM_TIMEOUT` | `--llm-timeout` (`build`) | `180.0` (connect: `15.0`) | *Timeout* de leitura HTTP em segundos para chamadas de extração e síntese no provedor LLM. |
+| `FF_JOBS_LLM_THINKING_LEVEL` | — | `LOW` | Nível de raciocínio dos modelos Gemini 4 (`LOW`, `MEDIUM`, `HIGH`, `XHIGH` ou `OFF` para omitir `thinkingConfig`). |
 | `GEMINI_API_KEY` | — | `None` | Chave da API Google Gemini (`GOOGLE_API_KEY` também é aceita como *fallback*). |
 | `OPENAI_API_KEY` | — | `None` | Chave Bearer para API da OpenAI ou endpoints compatíveis com `/chat/completions`. |
 | `OLLAMA_HOST` | `--llm-base-url` | `http://localhost:11434` | Endereço do servidor Ollama (reescreve automaticamente `0.0.0.0` para `127.0.0.1` e remove `/api` ou `/v1`). |
