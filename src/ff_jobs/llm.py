@@ -1,0 +1,1196 @@
+"""Interface e cliente HTTP de síntese estruturada via LLM (sem edição manual de `.tex`)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from ff_jobs.schemas import CVData, EvidenceGraph, JobSpec
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+DEFAULT_OPENAI_BASE_URL: Final[str] = "https://api.openai.com/v1"
+DEFAULT_GEMINI_BASE_URL: Final[str] = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_CLAUDE_BASE_URL: Final[str] = "https://api.anthropic.com"
+DEFAULT_OLLAMA_BASE_URL: Final[str] = "http://localhost:11434"
+DEFAULT_ANTHROPIC_VERSION: Final[str] = "2023-06-01"
+DEFAULT_CLAUDE_MAX_TOKENS: Final[int] = 8192
+
+DEFAULT_OPENAI_MODEL: Final[str] = "gpt-6.3-astra"
+DEFAULT_GEMINI_MODEL: Final[str] = "gemini-4-neon"
+DEFAULT_CLAUDE_MODEL: Final[str] = "claude-opus-5-6"
+DEFAULT_LLM_READ_TIMEOUT: Final[float] = 180.0
+DEFAULT_LLM_CONNECT_TIMEOUT: Final[float] = 15.0
+DEFAULT_OLLAMA_TIMEOUT: Final[float] = 180.0
+DEFAULT_GEMINI_THINKING_LEVEL: Final[str] = "LOW"
+
+ProviderName = Literal["openai", "gemini", "claude", "ollama"]
+
+
+@dataclass(frozen=True, slots=True)
+class SupportedModelInfo:
+    """Metadados de um modelo suportado no catálogo estático da CLI."""
+
+    provider: Literal["gemini", "claude", "openai"]
+    model_id: str
+    aliases: tuple[str, ...]
+    description: str
+
+
+DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-gemma-4",
+)
+
+DEFAULT_CLAUDE_FALLBACK_MODELS: Final[tuple[str, ...]] = (
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+)
+
+DEFAULT_OPENAI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    "gpt-5.4",
+    "gpt-5",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4o-mini",
+)
+
+_GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
+    "neon": "gemini-4-neon",
+    "gemini-neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+    "gemini-carbon": "gemini-4-carbon",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "helium": "gemini-helium",
+    "gemini-helium": "gemini-helium",
+    "gemma": "gemini-gemma-4",
+    "gemma-4": "gemini-gemma-4",
+    "gemini-gemma-4": "gemini-gemma-4",
+}
+
+_CLAUDE_MODEL_ALIASES: Final[dict[str, str]] = {
+    "opus": "claude-opus-5-6",
+    "claude-opus": "claude-opus-5-6",
+    "opus-5.6": "claude-opus-5-6",
+    "opus-5-6": "claude-opus-5-6",
+    "opus-5.5": "claude-opus-5-5",
+    "opus-5-5": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-6",
+    "claude-sonnet": "claude-sonnet-5-6",
+    "sonnet-5.6": "claude-sonnet-5-6",
+    "sonnet-5-6": "claude-sonnet-5-6",
+    "sonnet-5.5": "claude-sonnet-5-5",
+    "sonnet-5-5": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "claude-haiku": "claude-haiku-5-5",
+}
+
+_OPENAI_MODEL_ALIASES: Final[dict[str, str]] = {
+    "astra": "gpt-6.3-astra",
+    "gpt-6": "gpt-6.3-astra",
+    "sol": "gpt-6.2-sol",
+    "terra": "gpt-6.1-terra",
+    "luna": "gpt-6-luna",
+    "gpt-5": "gpt-5",
+    "gpt-4.1": "gpt-4.1",
+    "gpt-4o-mini": "gpt-4o-mini",
+}
+
+SUPPORTED_MODELS: Final[
+    dict[Literal["gemini", "claude", "openai"], tuple[SupportedModelInfo, ...]]
+] = {
+    "gemini": (
+        SupportedModelInfo("gemini", "gemini-4-neon", ("neon",), "Frontier reasoning Gemini 4"),
+        SupportedModelInfo(
+            "gemini", "gemini-4-carbon", ("carbon",), "Frontier multimodal Gemini 4"
+        ),
+        SupportedModelInfo(
+            "gemini", "gemini-4-hydrogen", ("hydrogen",), "Rápido e eficiente (Free/Paid)"
+        ),
+        SupportedModelInfo("gemini", "gemini-3.8-flash", (), "Workhorse rápido Gemini 3.8"),
+        SupportedModelInfo(
+            "gemini", "gemini-gemma-4", ("gemma", "gemma-4"), "Fallback leve Gemma 4"
+        ),
+    ),
+    "claude": (
+        SupportedModelInfo(
+            "claude", "claude-opus-5-6", ("opus", "opus-5.6"), "Frontier Claude Opus"
+        ),
+        SupportedModelInfo(
+            "claude", "claude-sonnet-5-6", ("sonnet", "sonnet-5.6"), "Equilibrado Claude Sonnet"
+        ),
+        SupportedModelInfo("claude", "claude-opus-5-5", ("opus-5.5",), "Claude Opus 5.5"),
+        SupportedModelInfo("claude", "claude-sonnet-5-5", ("sonnet-5.5",), "Claude Sonnet 5.5"),
+        SupportedModelInfo("claude", "claude-haiku-5-5", ("haiku",), "Claude Haiku rápido"),
+    ),
+    "openai": (
+        SupportedModelInfo(
+            "openai", "gpt-6.3-astra", ("astra", "gpt-6"), "Frontier OpenAI GPT-6.3 Astra"
+        ),
+        SupportedModelInfo("openai", "gpt-6.2-sol", ("sol",), "Equilibrado OpenAI GPT-6.2 Sol"),
+        SupportedModelInfo("openai", "gpt-6.1-terra", ("terra",), "Rápido OpenAI GPT-6.1 Terra"),
+        SupportedModelInfo(
+            "openai", "gpt-6-luna", ("luna",), "Econômico para extração estruturada"
+        ),
+        SupportedModelInfo("openai", "gpt-5.4", (), "OpenAI GPT-5.4"),
+        SupportedModelInfo("openai", "gpt-5", (), "OpenAI GPT-5"),
+        SupportedModelInfo("openai", "gpt-4.1", (), "OpenAI GPT-4.1 (contexto 1M)"),
+        SupportedModelInfo("openai", "gpt-4.1-mini", (), "OpenAI GPT-4.1 Mini"),
+        SupportedModelInfo("openai", "gpt-4o-mini", (), "OpenAI GPT-4o Mini (econômico)"),
+    ),
+}
+
+_RELEVANT_JOB_KEYS: Final[tuple[str, ...]] = (
+    "slug",
+    "title",
+    "company",
+    "seniority",
+    "location",
+    "work_mode",
+    "hiring_models",
+    "salary",
+    "published_at",
+    "skills_principais",
+    "skills_diferenciais",
+    "skills",
+)
+
+
+def list_supported_models(
+    provider: Literal["gemini", "claude", "openai"] | None = None,
+) -> list[SupportedModelInfo]:
+    """Retorna os modelos suportados do catálogo para um provedor ou para todos."""
+    if provider is not None:
+        return list(SUPPORTED_MODELS[provider])
+    items: list[SupportedModelInfo] = []
+    for prov_models in SUPPORTED_MODELS.values():
+        items.extend(prov_models)
+    return items
+
+
+def normalize_provider_name(raw_provider: str) -> ProviderName:
+    """Normaliza aliases de provedor (`anthropic` -> `claude`) e valida o valor."""
+    cleaned = raw_provider.strip().lower()
+    if cleaned == "anthropic":
+        return "claude"
+    if cleaned in ("openai", "gemini", "claude", "ollama"):
+        return cleaned  # type: ignore[return-value]
+    raise LLMConfigurationError(
+        f"Provedor LLM inválido: {raw_provider!r} "
+        "(esperado 'gemini', 'claude', 'openai' ou 'ollama')."
+    )
+
+
+def resolve_gemini_model_name(raw_model: str) -> str:
+    """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`, `gemma-4`)."""
+    stripped = raw_model.strip().removeprefix("models/")
+    return _GEMINI_MODEL_ALIASES.get(stripped.lower(), stripped)
+
+
+def resolve_claude_model_name(raw_model: str) -> str:
+    """Normaliza apelidos curtos do Claude (`opus`, `sonnet`, `haiku`) para IDs da API."""
+    stripped = raw_model.strip().removeprefix("anthropic.")
+    return _CLAUDE_MODEL_ALIASES.get(stripped.lower(), stripped)
+
+
+def resolve_openai_model_name(raw_model: str) -> str:
+    """Normaliza apelidos curtos da OpenAI (`astra`, `sol`, `terra`, `luna`) para IDs da API."""
+    stripped = raw_model.strip().removeprefix("openai/")
+    return _OPENAI_MODEL_ALIASES.get(stripped.lower(), stripped)
+
+
+def normalize_ollama_base_url(raw_url: str | None) -> str:
+    """Normaliza `OLLAMA_HOST` / `base_url` (adiciona `http://` se sem esquema e remove `/api`)."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return DEFAULT_OLLAMA_BASE_URL
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    cleaned = cleaned.rstrip("/")
+    for suffix in ("/api", "/v1"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].rstrip("/")
+    # `OLLAMA_HOST=0.0.0.0:11434` é comum no servidor; como cliente conectamos em 127.0.0.1
+    cleaned = re.sub(r"://0\.0\.0\.0(?=:|$|/)", "://127.0.0.1", cleaned)
+    return cleaned
+
+
+def fetch_ollama_models(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    timeout: float = 10.0,
+    transport: httpx.BaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Consulta `GET /api/tags` em uma instância Ollama local ou em cloud particular."""
+    resolved_base = normalize_ollama_base_url(base_url)
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    try:
+        with httpx.Client(
+            base_url=resolved_base,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            resp = client.get("/api/tags")
+    except httpx.HTTPError as exc:
+        raise LLMConfigurationError(
+            f"Falha ao conectar ao servidor Ollama em {resolved_base}: {exc}"
+        ) from exc
+
+    if resp.status_code in (401, 403):
+        raise LLMConfigurationError(
+            f"Acesso negado pelo servidor Ollama em {resolved_base} (HTTP {resp.status_code}). "
+            "Configure OLLAMA_API_KEY ou FF_JOBS_LLM_API_KEY caso sua cloud exija autenticação."
+        )
+    if resp.status_code >= 400:
+        raise LLMConfigurationError(
+            f"Erro HTTP {resp.status_code} ao listar modelos Ollama em {resolved_base}: "
+            f"{resp.text[:400]}"
+        )
+    data = resp.json()
+    models = data.get("models", []) if isinstance(data, dict) else []
+    return [m for m in models if isinstance(m, dict)]
+
+
+class LLMError(Exception):
+    """Erro base da camada de síntese via LLM."""
+
+
+class LLMConfigurationError(LLMError):
+    """Configuração, modelo inválido ou chave de API ausente/recusada."""
+
+
+class LLMQuotaExceededError(LLMError):
+    """Cota ou rate limit (HTTP 429) esgotado no provedor LLM após retries/fallbacks."""
+
+
+class LLMOutputValidationError(LLMError):
+    """Saída do LLM violou o schema JSON estrito do Pydantic."""
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    """Protocolo limpo para extração de `JobSpec` e síntese estrita de `CVData`."""
+
+    def extract_job_spec(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        evidence_graph: EvidenceGraph,
+    ) -> JobSpec:
+        """Analisa o anúncio da vaga e retorna `JobSpec` estrito."""
+
+    def synthesize_cv(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        job_spec: JobSpec,
+        evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
+        gate_errors: Sequence[str] = (),
+        previous_cv_data: CVData | None = None,
+    ) -> CVData:
+        """Gera ou corrige `CVData` em JSON estrito sem jamais tocar em arquivos `.tex`."""
+
+
+def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Converte o JSON Schema do Pydantic v2 para o formato estrito de Structured Outputs."""
+    schema = copy.deepcopy(model_cls.model_json_schema())
+
+    def _enforce_strict(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" or "properties" in node:
+                props = node.get("properties", {})
+                if isinstance(props, dict):
+                    node["additionalProperties"] = False
+                    node["required"] = list(props.keys())
+            for key, child in list(node.items()):
+                if key == "default":
+                    node.pop("default", None)
+                else:
+                    _enforce_strict(child)
+        elif isinstance(node, list):
+            for elem in node:
+                _enforce_strict(elem)
+
+    _enforce_strict(schema)
+    return schema
+
+
+def to_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
+    """Gera JSON Schema enxuto com `$defs` resolvidos inline para `responseJsonSchema` do Gemini."""
+    raw_schema = copy.deepcopy(model_cls.model_json_schema())
+    defs: dict[str, Any] = raw_schema.pop("$defs", {})
+
+    def _resolve_and_clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                ref_target = str(node["$ref"])
+                prefix = "#/$defs/"
+                if ref_target.startswith(prefix):
+                    def_name = ref_target.removeprefix(prefix)
+                    if def_name in defs:
+                        return _resolve_and_clean(copy.deepcopy(defs[def_name]))
+            cleaned: dict[str, Any] = {}
+            for key, val in node.items():
+                if key in ("title", "default", "$defs"):
+                    continue
+                cleaned[key] = _resolve_and_clean(val)
+            return cleaned
+        if isinstance(node, list):
+            return [_resolve_and_clean(item) for item in node]
+        return node
+
+    resolved = _resolve_and_clean(raw_schema)
+    return resolved if isinstance(resolved, dict) else raw_schema
+
+
+def _compact_job_payload(job_payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Filtra metadados supérfluos do catálogo para reduzir consumo de input tokens."""
+    compact: dict[str, Any] = {}
+    for key in _RELEVANT_JOB_KEYS:
+        val = job_payload.get(key)
+        if val is None or val == "" or val == [] or val == {}:
+            continue
+        if key == "company" and isinstance(val, dict):
+            company_name = val.get("name")
+            if company_name:
+                compact["company"] = company_name
+            continue
+        compact[key] = val
+
+    description = job_payload.get("description") or job_payload.get("description_md")
+    if isinstance(description, str) and description.strip():
+        compact["description"] = description.strip()
+
+    if not compact:
+        return dict(job_payload)
+    return compact
+
+
+def _compact_evidence_items(evidence_graph: EvidenceGraph) -> list[dict[str, Any]]:
+    """Envia apenas `(id, term, source_type, repo)` ao LLM, omitindo ponteiros longos."""
+    items: list[dict[str, Any]] = []
+    for item in evidence_graph.items:
+        entry: dict[str, Any] = {
+            "id": item.id,
+            "term": item.term,
+            "source_type": item.source_type,
+        }
+        if item.repo:
+            entry["repo"] = item.repo
+        items.append(entry)
+    return items
+
+
+def _build_job_spec_prompts(
+    job_payload: Mapping[str, Any],
+    evidence_graph: EvidenceGraph,
+) -> tuple[str, str]:
+    known_terms = sorted({item.term for item in evidence_graph.items})
+    system_prompt = (
+        "Você é um analisador técnico determinístico de vagas de engenharia de software. "
+        "Extraia exclusivamente em JSON aderente ao schema JobSpec:\n"
+        "- hard_blockers: restrições eliminatórias explícitas (ex.: cidadania/visto obrigatório "
+        "fora do Brasil, trabalho presencial exclusivo fora do país, stack incompatível).\n"
+        "- must_haves: tecnologias e competências obrigatórias.\n"
+        "- nice_to_haves: diferenciais técnicos.\n"
+        "- detected_language: 'pt' ou 'en' conforme o idioma predominante do anúncio."
+    )
+    user_prompt = json.dumps(
+        {
+            "job": _compact_job_payload(job_payload),
+            "candidate_verified_terms": known_terms,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return system_prompt, user_prompt
+
+
+def _build_cv_synthesis_prompts(
+    *,
+    job_payload: Mapping[str, Any],
+    job_spec: JobSpec,
+    evidence_graph: EvidenceGraph,
+    candidate_context: Mapping[str, Any] | None,
+    gate_errors: Sequence[str],
+    previous_cv_data: CVData | None,
+) -> tuple[str, str]:
+    system_prompt = (
+        "Você é um motor de síntese estruturada de currículos ATS-friendly. "
+        "Você NUNCA escreve comandos LaTeX (como \\textbf, \\item ou %). Produza apenas texto "
+        "puro dentro do JSON estrito CVData obedecendo:\n"
+        "1. Todo skill, bullet e projeto DEVE referenciar um 'evidence_ref' existente em "
+        "evidence_graph_items.\n"
+        "2. É estritamente PROIBIDO citar qualquer tecnologia ausente de evidence_graph_items; "
+        "registre requisitos sem evidência em 'unsupported_requirements'.\n"
+        "3. Máximo de 3 experiências e 3 projetos, cabendo em 1 página A4.\n"
+        "4. Cada project.summary deve ter NO MÁXIMO 150 caracteres em uma única linha.\n"
+        "5. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
+    )
+    payload: dict[str, Any] = {
+        "job": _compact_job_payload(job_payload),
+        "job_spec": job_spec.model_dump(mode="json"),
+        "evidence_graph_items": _compact_evidence_items(evidence_graph),
+        "candidate_context": dict(candidate_context or {}),
+    }
+    if gate_errors:
+        payload["retry_instructions"] = (
+            "A tentativa anterior falhou nos gates de verificação. Corrija TODOS os erros abaixo "
+            "(compacte textos longos em caso de Overfull/ >1 página, remova termos sem evidência "
+            "e respeite <= 150 caracteres em project.summary):"
+        )
+        payload["gate_errors"] = list(gate_errors)
+    if previous_cv_data is not None:
+        payload["previous_cv_data"] = previous_cv_data.model_dump(mode="json")
+
+    return system_prompt, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_unrecoverable_model_quota_429(response: httpx.Response) -> bool:
+    """Detecta 429 de cota zero no modelo (`limit: 0`) ou esgotamento diário/faturamento."""
+    text = response.text
+    if re.search(r"limit:\s*0\b", text, flags=re.IGNORECASE):
+        return True
+    if re.search(
+        r"(?:PerDay|per_day|insufficient_quota|billing_not_active)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _parse_llm_retry_delay_seconds(
+    response: httpx.Response,
+    attempt: int,
+    max_backoff_seconds: float,
+) -> float:
+    """Extrai espera de `Retry-After` ou `RetryInfo.retryDelay` do Gemini com teto seguro."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return min(max(0.0, float(retry_after.strip())), max_backoff_seconds)
+        except ValueError:
+            pass
+
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            details = err_obj.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and isinstance(item.get("retryDelay"), str):
+                        raw_delay = item["retryDelay"].strip().rstrip("s")
+                        try:
+                            return min(max(0.0, float(raw_delay)), max_backoff_seconds)
+                        except ValueError:
+                            pass
+            msg = str(err_obj.get("message") or "")
+            retry_in_match = re.search(r"retry in\s+([0-9]+(?:\.[0-9]+)?)s", msg, re.IGNORECASE)
+            if retry_in_match:
+                return min(max(0.0, float(retry_in_match.group(1))), max_backoff_seconds)
+
+    fallback = float(2 ** (attempt + 1))
+    return min(fallback, max_backoff_seconds)
+
+
+class StructuredHTTPLLMClient:
+    """Cliente HTTP configurável (`openai`, `gemini`, `claude` ou `ollama`) com JSON estrito."""
+
+    def __init__(
+        self,
+        *,
+        provider: ProviderName | Literal["anthropic"] = "openai",
+        api_key: str | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        temperature: float = 0.0,
+        thinking_level: str | None = DEFAULT_GEMINI_THINKING_LEVEL,
+        anthropic_version: str = DEFAULT_ANTHROPIC_VERSION,
+        max_tokens: int = DEFAULT_CLAUDE_MAX_TOKENS,
+        transport: httpx.BaseTransport | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        max_retries_429: int = 2,
+        max_retries_timeout: int = 1,
+        max_backoff_seconds: float = 45.0,
+    ) -> None:
+        normalized_provider = normalize_provider_name(provider)
+        clean_key = (api_key or "").strip()
+        if normalized_provider in ("openai", "gemini", "claude") and not clean_key:
+            raise LLMConfigurationError(
+                f"Chave de API obrigatória ausente para o provedor {normalized_provider!r}."
+            )
+
+        self.provider: ProviderName = normalized_provider
+        self._api_key = clean_key
+        self.temperature = temperature
+        self._max_tokens = max(256, max_tokens)
+        cleaned_thinking = (thinking_level or "").strip().upper()
+        self.thinking_level: str | None = (
+            None if cleaned_thinking in ("", "OFF", "NONE") else cleaned_thinking
+        )
+        self._sleep_fn = sleep_fn
+        self._max_retries_429 = max(0, max_retries_429)
+        self._max_retries_timeout = max(0, max_retries_timeout)
+        self._max_backoff_seconds = max(0.1, max_backoff_seconds)
+        self._explicit_model = bool(model and model.strip())
+
+        default_http_timeout = httpx.Timeout(
+            DEFAULT_LLM_READ_TIMEOUT,
+            connect=DEFAULT_LLM_CONNECT_TIMEOUT,
+        )
+
+        if self.provider == "openai":
+            raw_openai_model = (model or DEFAULT_OPENAI_MODEL).strip()
+            self.model = resolve_openai_model_name(raw_openai_model)
+            resolved_base = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+            resolved_timeout: float | httpx.Timeout = (
+                default_http_timeout if timeout is None else timeout
+            )
+            headers = {
+                "Authorization": f"Bearer {clean_key}",
+                "Content-Type": "application/json",
+            }
+        elif self.provider == "gemini":
+            raw_model = (model or DEFAULT_GEMINI_MODEL).strip()
+            self.model = resolve_gemini_model_name(raw_model)
+            resolved_base = (base_url or DEFAULT_GEMINI_BASE_URL).rstrip("/")
+            resolved_timeout = default_http_timeout if timeout is None else timeout
+            headers = {
+                "x-goog-api-key": clean_key,
+                "Content-Type": "application/json",
+            }
+        elif self.provider == "claude":
+            raw_claude_model = (model or DEFAULT_CLAUDE_MODEL).strip()
+            self.model = resolve_claude_model_name(raw_claude_model)
+            resolved_base = (base_url or DEFAULT_CLAUDE_BASE_URL).rstrip("/")
+            if resolved_base.endswith("/v1"):
+                resolved_base = resolved_base[:-3].rstrip("/")
+            resolved_timeout = default_http_timeout if timeout is None else timeout
+            headers = {
+                "x-api-key": clean_key,
+                "anthropic-version": anthropic_version.strip() or DEFAULT_ANTHROPIC_VERSION,
+                "Content-Type": "application/json",
+            }
+        else:
+            resolved_base = normalize_ollama_base_url(base_url)
+            resolved_timeout = (
+                httpx.Timeout(DEFAULT_OLLAMA_TIMEOUT, connect=DEFAULT_LLM_CONNECT_TIMEOUT)
+                if timeout is None
+                else timeout
+            )
+            raw_ollama_model = (model or "").strip()
+            if not raw_ollama_model:
+                available = self._discover_ollama_model_names(
+                    resolved_base, clean_key, transport
+                )
+                hint = (
+                    f" Modelos encontrados em {resolved_base}: {', '.join(available)}."
+                    if available
+                    else f" Nenhum modelo listado em {resolved_base} (use 'ollama pull <modelo>')."
+                )
+                raise LLMConfigurationError(
+                    "Modelo Ollama não especificado. Defina FF_JOBS_LLM_MODEL ou passe "
+                    f"'--model <nome>'.{hint}"
+                )
+            self.model = raw_ollama_model
+            headers = {"Content-Type": "application/json"}
+            if clean_key:
+                headers["Authorization"] = f"Bearer {clean_key}"
+
+        self.base_url = resolved_base
+        self._client = httpx.Client(
+            base_url=resolved_base,
+            headers=headers,
+            timeout=resolved_timeout,
+            transport=transport,
+        )
+
+    @staticmethod
+    def _discover_ollama_model_names(
+        base_url: str,
+        api_key: str,
+        transport: httpx.BaseTransport | None,
+    ) -> list[str]:
+        try:
+            models = fetch_ollama_models(
+                base_url=base_url,
+                api_key=api_key or None,
+                timeout=5.0,
+                transport=transport,
+            )
+            return [str(m["name"]) for m in models if m.get("name")]
+        except LLMConfigurationError:
+            return []
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> StructuredHTTPLLMClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def _post_with_retry_429(
+        self,
+        path: str,
+        json_body: Mapping[str, Any],
+    ) -> httpx.Response:
+        attempt_429 = 0
+        attempt_timeout = 0
+        while True:
+            try:
+                resp = self._client.post(path, json=json_body)
+            except httpx.TimeoutException as exc:
+                if attempt_timeout < self._max_retries_timeout:
+                    attempt_timeout += 1
+                    self._sleep_fn(min(2.0 * attempt_timeout, self._max_backoff_seconds))
+                    continue
+                raise LLMConfigurationError(
+                    f"Timeout ao chamar provedor {self.provider!r} "
+                    f"em {self.base_url}{path}: {exc} "
+                    "(aumente --llm-timeout / FF_JOBS_LLM_TIMEOUT ou troque de modelo)."
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LLMConfigurationError(
+                    f"Falha de conexão ao chamar provedor {self.provider!r} "
+                    f"em {self.base_url}{path}: {exc}"
+                ) from exc
+            if resp.status_code != 429:
+                return resp
+            if _is_unrecoverable_model_quota_429(resp) or attempt_429 >= self._max_retries_429:
+                return resp
+            delay = _parse_llm_retry_delay_seconds(
+                resp,
+                attempt_429,
+                self._max_backoff_seconds,
+            )
+            attempt_429 += 1
+            self._sleep_fn(delay)
+
+    def _call_structured(
+        self,
+        *,
+        schema_name: str,
+        model_cls: type[TModel],
+        system_prompt: str,
+        user_prompt: str,
+    ) -> TModel:
+        strict_schema = to_strict_json_schema(model_cls)
+
+        if self.provider == "openai":
+            candidate_models: tuple[str, ...] = (
+                (self.model,)
+                if self._explicit_model
+                else (
+                    self.model,
+                    *(m for m in DEFAULT_OPENAI_FALLBACK_MODELS if m != self.model),
+                )
+            )
+            response: httpx.Response | None = None
+            tried_models: list[str] = []
+            last_timeout_err: LLMConfigurationError | None = None
+
+            for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
+                request_body: dict[str, Any] = {
+                    "model": candidate_model,
+                    "temperature": self.temperature,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": schema_name,
+                            "strict": True,
+                            "schema": strict_schema,
+                        },
+                    },
+                }
+                try:
+                    resp = self._post_with_retry_429("/chat/completions", request_body)
+                except LLMConfigurationError as exc:
+                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        last_timeout_err = exc
+                        continue
+                    raise
+
+                # Modelos reasoning da OpenAI podem rejeitar temperature explícito com HTTP 400
+                if resp.status_code == 400 and "temperature" in resp.text.lower():
+                    no_temp_body = {k: v for k, v in request_body.items() if k != "temperature"}
+                    resp = self._post_with_retry_429("/chat/completions", no_temp_body)
+
+                response = resp
+                if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
+                    continue
+                self.model = candidate_model
+                break
+
+            if response is None:
+                if last_timeout_err is not None:
+                    models_info = ", ".join(tried_models)
+                    raise LLMConfigurationError(
+                        f"Timeout em toda a cadeia OpenAI ([{models_info}]): {last_timeout_err}"
+                    ) from last_timeout_err
+                raise LLMConfigurationError("Nenhuma resposta obtida do provedor OpenAI.")
+            if response.status_code == 429:
+                models_info = ", ".join(tried_models)
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no provedor OpenAI-compatível (429; modelos "
+                    f"tentados: [{models_info}]): {response.text[:1200]}"
+                )
+            if response.status_code in (401, 403, 404):
+                models_info = ", ".join(tried_models)
+                raise LLMConfigurationError(
+                    f"Erro HTTP {response.status_code} de configuração/modelo no provedor "
+                    f"OpenAI-compatível (modelos tentados: [{models_info}]): "
+                    f"{response.text[:1200]}"
+                )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
+                    f"{response.text[:1200]}"
+                )
+            data = response.json()
+            try:
+                raw_content = data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem choices[0].message.content do provedor LLM: {data!r}"
+                ) from exc
+        elif self.provider == "claude":
+            # Anthropic Messages API (/v1/messages) com Structured Outputs via output_config.format
+            claude_schema = to_strict_json_schema(model_cls)
+            candidate_models = (
+                (self.model,)
+                if self._explicit_model
+                else (
+                    self.model,
+                    *(m for m in DEFAULT_CLAUDE_FALLBACK_MODELS if m != self.model),
+                )
+            )
+            response = None
+            tried_models = []
+            last_timeout_err = None
+
+            for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
+                request_body = {
+                    "model": candidate_model,
+                    "max_tokens": self._max_tokens,
+                    "system": system_prompt,
+                    "messages": [{"role": "user", "content": user_prompt}],
+                    "output_config": {
+                        "format": {
+                            "type": "json_schema",
+                            "schema": claude_schema,
+                        }
+                    },
+                }
+                try:
+                    resp = self._post_with_retry_429("/v1/messages", request_body)
+                except LLMConfigurationError as exc:
+                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        last_timeout_err = exc
+                        continue
+                    raise
+
+                response = resp
+                if resp.status_code in (404, 429, 503, 504, 529) and not self._explicit_model:
+                    continue
+                self.model = candidate_model
+                break
+
+            if response is None:
+                if last_timeout_err is not None:
+                    models_info = ", ".join(tried_models)
+                    raise LLMConfigurationError(
+                        f"Timeout em toda a cadeia Claude ([{models_info}]): {last_timeout_err}"
+                    ) from last_timeout_err
+                raise LLMConfigurationError("Nenhuma resposta obtida do provedor Claude.")
+            if response.status_code == 429:
+                models_info = ", ".join(tried_models)
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no provedor Claude (429; modelos tentados: "
+                    f"[{models_info}]): {response.text[:1200]}"
+                )
+            if response.status_code in (401, 403, 404):
+                models_info = ", ".join(tried_models)
+                raise LLMConfigurationError(
+                    f"Erro HTTP {response.status_code} de configuração/modelo no provedor Claude "
+                    f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
+                    f"{response.text[:1200]}"
+                )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no provedor Claude: {response.text[:1200]}"
+                )
+            data = response.json()
+            try:
+                content_blocks = data["content"]
+                text_blocks = [
+                    block["text"]
+                    for block in content_blocks
+                    if isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                ]
+                raw_content = text_blocks[-1]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem content[*].text do provedor Claude: {data!r}"
+                ) from exc
+        elif self.provider == "ollama":
+            # API nativa do Ollama (/api/chat) com Structured Outputs via campo `format`
+            ollama_schema = to_gemini_json_schema(model_cls)
+            request_body = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "stream": False,
+                "format": ollama_schema,
+                "options": {
+                    "temperature": self.temperature,
+                },
+            }
+            response = self._post_with_retry_429("/api/chat", request_body)
+            if response.status_code == 429:
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no servidor Ollama ({self.base_url}, "
+                    f"model={self.model!r}): {response.text[:1200]}"
+                )
+            if response.status_code in (401, 403):
+                raise LLMConfigurationError(
+                    f"Acesso negado pelo servidor Ollama em {self.base_url} "
+                    f"(HTTP {response.status_code}). Defina OLLAMA_API_KEY ou "
+                    f"FF_JOBS_LLM_API_KEY se sua cloud exigir token Bearer."
+                )
+            if response.status_code == 404:
+                raise LLMConfigurationError(
+                    f"Modelo ou rota não encontrada no servidor Ollama em {self.base_url} "
+                    f"(model={self.model!r}, HTTP 404): {response.text[:600]}"
+                )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no servidor Ollama ({self.base_url}): "
+                    f"{response.text[:1200]}"
+                )
+            data = response.json()
+            try:
+                raw_content = data["message"]["content"]
+            except (KeyError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem message.content do servidor Ollama: {data!r}"
+                ) from exc
+            if isinstance(raw_content, str):
+                # Remove eventual bloco <think>...</think> caso modelo de raciocínio o emita
+                raw_content = re.sub(
+                    r"^\s*<think>.*?</think>\s*",
+                    "",
+                    raw_content,
+                    flags=re.DOTALL,
+                )
+        else:
+            gemini_schema = to_gemini_json_schema(model_cls)
+            base_gen_config: dict[str, Any] = {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": gemini_schema,
+            }
+            candidate_models: tuple[str, ...] = (
+                (self.model,)
+                if self._explicit_model
+                else (
+                    self.model,
+                    *(m for m in DEFAULT_GEMINI_FALLBACK_MODELS if m != self.model),
+                )
+            )
+            response = None
+            tried_models: list[str] = []
+            last_timeout_err: LLMConfigurationError | None = None
+
+            for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
+                gen_config = dict(base_gen_config)
+                if self.thinking_level and "gemma" not in candidate_model.lower():
+                    gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+
+                request_body = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": gen_config,
+                }
+                model_path = f"/models/{candidate_model}:generateContent"
+                try:
+                    resp = self._post_with_retry_429(model_path, request_body)
+                except LLMConfigurationError as exc:
+                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        last_timeout_err = exc
+                        continue
+                    raise
+
+                # Se um modelo não suportar thinkingConfig (HTTP 400), reenvia sem thinkingConfig
+                if (
+                    resp.status_code == 400
+                    and "thinkingConfig" in gen_config
+                    and "thinking" in resp.text.lower()
+                ):
+                    fallback_body = {
+                        **request_body,
+                        "generationConfig": dict(base_gen_config),
+                    }
+                    resp = self._post_with_retry_429(model_path, fallback_body)
+
+                response = resp
+                if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
+                    continue
+                self.model = candidate_model
+                break
+
+            if response is None:
+                if last_timeout_err is not None:
+                    models_info = ", ".join(tried_models)
+                    raise LLMConfigurationError(
+                        f"Timeout em toda a cadeia Gemini ([{models_info}]): {last_timeout_err}"
+                    ) from last_timeout_err
+                raise LLMConfigurationError("Nenhuma resposta obtida do provedor Gemini.")
+            if response.status_code == 429:
+                models_info = ", ".join(tried_models)
+                raise LLMQuotaExceededError(
+                    f"Cota/rate limit excedido no provedor Gemini (429; modelos tentados: "
+                    f"[{models_info}]): {response.text[:1200]}"
+                )
+            if response.status_code in (401, 403, 404):
+                models_info = ", ".join(tried_models)
+                raise LLMConfigurationError(
+                    f"Erro HTTP {response.status_code} de configuração/modelo no provedor Gemini "
+                    f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
+                    f"{response.text[:1200]}"
+                )
+            if response.status_code >= 400:
+                raise LLMError(
+                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:1200]}"
+                )
+            data = response.json()
+            try:
+                parts = data["candidates"][0]["content"]["parts"]
+                non_thought_texts = [
+                    part["text"]
+                    for part in parts
+                    if isinstance(part, dict)
+                    and not part.get("thought")
+                    and isinstance(part.get("text"), str)
+                ]
+                raw_content = non_thought_texts[-1] if non_thought_texts else parts[-1]["text"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise LLMOutputValidationError(
+                    f"Resposta sem candidates[0].content.parts[*].text do Gemini: {data!r}"
+                ) from exc
+
+        try:
+            if isinstance(raw_content, str):
+                return model_cls.model_validate_json(raw_content)
+            return model_cls.model_validate(raw_content)
+        except ValidationError as exc:
+            raise LLMOutputValidationError(
+                f"Falha de validação Pydantic em {schema_name}: {exc}"
+            ) from exc
+
+    def extract_job_spec(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        evidence_graph: EvidenceGraph,
+    ) -> JobSpec:
+        sys_prompt, usr_prompt = _build_job_spec_prompts(job_payload, evidence_graph)
+        return self._call_structured(
+            schema_name="job_spec",
+            model_cls=JobSpec,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+        )
+
+    def synthesize_cv(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        job_spec: JobSpec,
+        evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
+        gate_errors: Sequence[str] = (),
+        previous_cv_data: CVData | None = None,
+    ) -> CVData:
+        sys_prompt, usr_prompt = _build_cv_synthesis_prompts(
+            job_payload=job_payload,
+            job_spec=job_spec,
+            evidence_graph=evidence_graph,
+            candidate_context=candidate_context,
+            gate_errors=gate_errors,
+            previous_cv_data=previous_cv_data,
+        )
+        return self._call_structured(
+            schema_name="cv_data",
+            model_cls=CVData,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+        )
+
+
+def create_llm_client_from_env(
+    *,
+    environ: Mapping[str, str] | None = None,
+    provider_override: str | None = None,
+    model_override: str | None = None,
+    base_url_override: str | None = None,
+    timeout_override: float | None = None,
+    transport: httpx.BaseTransport | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> StructuredHTTPLLMClient:
+    """Instancia `StructuredHTTPLLMClient` via ambiente (`gemini`, `claude`, `openai`, `ollama`)."""
+    env = environ if environ is not None else os.environ
+    raw_provider = (
+        provider_override.strip().lower()
+        if provider_override and provider_override.strip()
+        else env.get("FF_JOBS_LLM_PROVIDER", "").strip().lower()
+    )
+
+    if not raw_provider:
+        if env.get("ANTHROPIC_API_KEY") or env.get("CLAUDE_API_KEY"):
+            raw_provider = "claude"
+        elif env.get("OPENAI_API_KEY") or env.get("FF_JOBS_LLM_API_KEY"):
+            raw_provider = "openai"
+        elif env.get("GEMINI_API_KEY") or env.get("GOOGLE_API_KEY"):
+            raw_provider = "gemini"
+        elif env.get("OLLAMA_HOST") or env.get("OLLAMA_API_KEY"):
+            raw_provider = "ollama"
+        else:
+            raw_provider = "openai"
+
+    provider = normalize_provider_name(raw_provider)
+
+    raw_timeout = env.get("FF_JOBS_LLM_TIMEOUT", "").strip()
+    timeout_val: float | None = timeout_override
+    if timeout_val is None and raw_timeout:
+        try:
+            timeout_val = float(raw_timeout)
+        except ValueError as exc:
+            raise LLMConfigurationError(
+                f"FF_JOBS_LLM_TIMEOUT inválido: {raw_timeout!r} (esperado número em segundos)."
+            ) from exc
+
+    thinking_level = (
+        env.get("FF_JOBS_LLM_THINKING_LEVEL", "").strip() or DEFAULT_GEMINI_THINKING_LEVEL
+    )
+    anthropic_version = env.get("ANTHROPIC_VERSION", "").strip() or DEFAULT_ANTHROPIC_VERSION
+
+    model = (
+        model_override.strip()
+        if model_override and model_override.strip()
+        else env.get("FF_JOBS_LLM_MODEL", "").strip() or None
+    )
+
+    if provider == "openai":
+        api_key = (env.get("FF_JOBS_LLM_API_KEY") or env.get("OPENAI_API_KEY") or "").strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Chave de API OpenAI ausente. Defina FF_JOBS_LLM_API_KEY ou OPENAI_API_KEY "
+                "(ou use --provider gemini / --provider claude / --provider ollama)."
+            )
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+        )
+    elif provider == "claude":
+        api_key = (
+            env.get("FF_JOBS_LLM_API_KEY")
+            or env.get("ANTHROPIC_API_KEY")
+            or env.get("CLAUDE_API_KEY")
+            or ""
+        ).strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Chave de API Claude ausente. Defina FF_JOBS_LLM_API_KEY, ANTHROPIC_API_KEY "
+                "ou CLAUDE_API_KEY."
+            )
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+        )
+    elif provider == "gemini":
+        api_key = (
+            env.get("FF_JOBS_LLM_API_KEY")
+            or env.get("GEMINI_API_KEY")
+            or env.get("GOOGLE_API_KEY")
+            or ""
+        ).strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "Chave de API Gemini ausente. Defina FF_JOBS_LLM_API_KEY ou GEMINI_API_KEY."
+            )
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else env.get("FF_JOBS_LLM_BASE_URL", "").strip() or None
+        )
+    else:
+        # Provedor Ollama: suporta execução local sem chave ou cloud particular com Bearer token
+        api_key = (env.get("FF_JOBS_LLM_API_KEY") or env.get("OLLAMA_API_KEY") or "").strip()
+        base_url = (
+            base_url_override.strip()
+            if base_url_override and base_url_override.strip()
+            else (
+                env.get("FF_JOBS_LLM_BASE_URL", "").strip()
+                or env.get("OLLAMA_HOST", "").strip()
+                or DEFAULT_OLLAMA_BASE_URL
+            )
+        )
+
+    return StructuredHTTPLLMClient(
+        provider=provider,
+        api_key=api_key or None,
+        model=model,
+        base_url=base_url,
+        timeout=timeout_val,
+        thinking_level=thinking_level,
+        anthropic_version=anthropic_version,
+        transport=transport,
+        sleep_fn=sleep_fn,
+    )

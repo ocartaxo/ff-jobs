@@ -1,0 +1,1105 @@
+"""Testes E2E da CLI, pipeline fail-closed e cliente LLM estruturado (Etapa 6)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from ff_jobs.cli import create_app
+from ff_jobs.db import JobRepository, JobStatus
+from ff_jobs.llm import (
+    DEFAULT_CLAUDE_FALLBACK_MODELS,
+    DEFAULT_GEMINI_FALLBACK_MODELS,
+    DEFAULT_OPENAI_FALLBACK_MODELS,
+    LLMConfigurationError,
+    LLMQuotaExceededError,
+    StructuredHTTPLLMClient,
+    create_llm_client_from_env,
+    fetch_ollama_models,
+    list_supported_models,
+    normalize_ollama_base_url,
+)
+from ff_jobs.rebase import RebaseClient
+from ff_jobs.schemas import (
+    CVBullet,
+    CVContactItem,
+    CVData,
+    CVEducation,
+    CVExperience,
+    CVHeader,
+    CVProject,
+    CVSkillCategory,
+    CVSkillItem,
+    EvidenceGraph,
+    JobSpec,
+)
+from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
+from ff_jobs.verify import ensure_baseline
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TEMPLATE_PATH = REPO_ROOT / DEFAULT_TEMPLATE_RELPATH
+
+
+def _git(repo: Path, *args: str, author_name: str, author_email: str) -> None:
+    env = {
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": author_name,
+        "GIT_COMMITTER_EMAIL": author_email,
+        "HOME": str(repo),
+        "PATH": "/usr/bin:/bin",
+    }
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def _create_candidate_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo_dir), "init"], check=True, capture_output=True, text=True)
+    (repo_dir / "pyproject.toml").write_text(
+        """
+[project]
+name = "payments-core"
+version = "0.1.0"
+dependencies = [
+    "fastapi>=0.115.0",
+    "psycopg>=3.2.0",
+    "pytest>=8.2.0",
+]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "app.py").write_text(
+        "from fastapi import FastAPI\nimport psycopg\n\napp = FastAPI()\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "test_app.py").write_text("import pytest\n", encoding="utf-8")
+    (repo_dir / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+    (repo_dir / "main.tf").write_text(
+        'provider "aws" {\n  region = "us-east-1"\n}\n',
+        encoding="utf-8",
+    )
+
+    _git(repo_dir, "add", ".", author_name="Maria Silva", author_email="maria@exemplo.com")
+    _git(
+        repo_dir,
+        "commit",
+        "-m",
+        "feat: core payments service",
+        author_name="Maria Silva",
+        author_email="maria@exemplo.com",
+    )
+
+
+@pytest.fixture(scope="module")
+def shared_baseline_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    baseline_path = tmp_path_factory.mktemp("cli_baseline") / "baseline.json"
+    ensure_baseline(template_path=TEMPLATE_PATH, baseline_path=baseline_path)
+    return baseline_path
+
+
+def _make_valid_cv_from_graph(graph: EvidenceGraph) -> CVData:
+    def _ref(term: str) -> str:
+        matches = graph.find_by_term(term)
+        assert matches, f"Termo {term!r} não encontrado no grafo de teste"
+        return matches[0].id
+
+    metric_ref = "metric:latencia-p99"
+    assert graph.has_id(metric_ref)
+
+    return CVData(
+        language="pt",
+        header=CVHeader(
+            full_name="Maria Clara Silva",
+            contacts=[
+                CVContactItem(label="+55 11 98888-7777"),
+                CVContactItem(
+                    label="maria@exemplo.com",
+                    url="mailto:maria@exemplo.com",
+                ),
+                CVContactItem(
+                    label="GitHub",
+                    url="https://github.com/mariaclarasilva",
+                ),
+            ],
+        ),
+        summary=(
+            "Engenheira de Software Sênior especializada em APIs financeiras em Python e "
+            "FastAPI com PostgreSQL, containers Docker na AWS e testes automatizados com pytest."
+        ),
+        summary_highlights=["Python", "FastAPI", "PostgreSQL", "Docker", "AWS", "pytest"],
+        skills=[
+            CVSkillCategory(
+                category="Backend & Cloud",
+                items=[
+                    CVSkillItem(name="Python", evidence_ref=_ref("Python")),
+                    CVSkillItem(name="FastAPI", evidence_ref=_ref("FastAPI")),
+                    CVSkillItem(name="PostgreSQL", evidence_ref=_ref("PostgreSQL")),
+                    CVSkillItem(name="Docker", evidence_ref=_ref("Docker")),
+                    CVSkillItem(name="AWS", evidence_ref=_ref("AWS")),
+                    CVSkillItem(name="pytest", evidence_ref=_ref("pytest")),
+                ],
+            )
+        ],
+        experiences=[
+            CVExperience(
+                role="Senior Backend Engineer",
+                company="FintechBR",
+                location="Remoto",
+                period="2022 -- Atual",
+                bullets=[
+                    CVBullet(
+                        text=(
+                            "Otimizou serviços críticos em Python e FastAPI com PostgreSQL, "
+                            "obtendo redução de 40% na latência p99."
+                        ),
+                        evidence_ref=metric_ref,
+                        highlights=["Python", "FastAPI", "PostgreSQL", "40%"],
+                        supporting_evidence_refs=[
+                            _ref("Python"),
+                            _ref("FastAPI"),
+                            _ref("PostgreSQL"),
+                        ],
+                    )
+                ],
+            )
+        ],
+        education=[
+            CVEducation(
+                degree="Bacharelado em Ciência da Computação",
+                institution="USP",
+                period="2015 -- 2019",
+            )
+        ],
+        projects=[
+            CVProject(
+                name="PaymentsCore",
+                summary=(
+                    "API transacional em Python e FastAPI com PostgreSQL empacotada em Docker."
+                ),
+                url="https://github.com/mariaclarasilva/payments-core",
+                evidence_ref=_ref("FastAPI"),
+                highlights=["Python", "FastAPI", "PostgreSQL", "Docker"],
+                supporting_evidence_refs=[
+                    _ref("Python"),
+                    _ref("PostgreSQL"),
+                    _ref("Docker"),
+                ],
+            )
+        ],
+    )
+
+
+class FakeLLMClient:
+    """Mock determinístico de `LLMClient` para testes do pipeline e CLI."""
+
+    def __init__(self, *, fail_first_cycle: bool = False, always_fail: bool = False) -> None:
+        self.fail_first_cycle = fail_first_cycle
+        self.always_fail = always_fail
+        self.synthesize_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def extract_job_spec(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        evidence_graph: EvidenceGraph,
+    ) -> JobSpec:
+        slug = str(job_payload.get("slug", ""))
+        if "blocked" in slug:
+            return JobSpec(
+                hard_blockers=["US citizenship required"],
+                must_haves=["Python"],
+                detected_language="en",
+            )
+        return JobSpec(
+            hard_blockers=[],
+            must_haves=["Python", "PostgreSQL", "Docker"],
+            nice_to_haves=["AWS"],
+            detected_language="pt",
+        )
+
+    def synthesize_cv(
+        self,
+        *,
+        job_payload: Mapping[str, Any],
+        job_spec: JobSpec,
+        evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
+        gate_errors: Sequence[str] = (),
+        previous_cv_data: CVData | None = None,
+    ) -> CVData:
+        slug = str(job_payload.get("slug", ""))
+        self.synthesize_calls.append((slug, tuple(gate_errors)))
+        base_cv = _make_valid_cv_from_graph(evidence_graph)
+
+        if self.always_fail:
+            bad_skill = CVSkillItem(name="Python", evidence_ref="code:inexistente:id")
+            return base_cv.model_copy(
+                update={"skills": [CVSkillCategory(category="X", items=[bad_skill])]}
+            )
+
+        if self.fail_first_cycle and not gate_errors:
+            # 1º ciclo injeta Kubernetes (ausente do grafo) para acionar retry fail-closed
+            bad_bullet = CVBullet(
+                text="Operou clusters Kubernetes globais em produção.",
+                evidence_ref=base_cv.skills[0].items[0].evidence_ref,
+            )
+            bad_exp = base_cv.experiences[0].model_copy(update={"bullets": [bad_bullet]})
+            return base_cv.model_copy(update={"experiences": [bad_exp]})
+
+        return base_cv
+
+
+def test_full_cli_lifecycle_fetch_index_build_queue_mark_applied_and_dismiss(
+    tmp_path: Path,
+    shared_baseline_file: Path,
+) -> None:
+    repo_dir = tmp_path / "payments-core"
+    _create_candidate_repo(repo_dir)
+
+    metrics_file = tmp_path / "business_metrics.yaml"
+    metrics_file.write_text(
+        """
+metrics:
+  - id: "metric:latencia-p99"
+    term: "Redução de 40% na latência p99"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text(
+        """
+target_stack:
+  - python
+  - postgres
+  - docker
+  - aws
+skills_modo: "ou"
+nivel:
+  - senior
+modelo:
+  - pj
+q: ""
+hard_exclusions:
+  - wordpress
+min_must_have_score: 0.60
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f"""
+git_author: "maria@exemplo.com"
+repos:
+  - "{repo_dir.as_posix()}"
+business_metrics_path: "{metrics_file.as_posix()}"
+template_path: "{TEMPLATE_PATH.as_posix()}"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "data" / "jobs.db"
+    evidence_file = tmp_path / "data" / "evidence_graph.json"
+    output_dir = tmp_path / "output"
+    queue_md_file = output_dir / "fila.md"
+
+    put_requests: list[tuple[str, dict[str, Any] | None]] = []
+
+    def rebase_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/meta":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "catalogo": {"vagas": 10, "empresas": 5},
+                        "recorte": [],
+                        "skills": [
+                            {"slug": s, "total": 10, "label": s, "categoria": "x"}
+                            for s in ("python", "postgres", "docker", "aws")
+                        ],
+                        "categorias": [],
+                        "niveis": [{"slug": "senior", "label": "sênior", "total": 5}],
+                        "modelos": [{"slug": "pj", "label": "PJ", "total": 5}],
+                        "limites": {"por_pagina_max": 50, "por_pagina_padrao": 20},
+                    }
+                },
+            )
+        if request.url.path == "/api/v1/eu/vagas" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "slug": "vaga-ja-em-processo",
+                            "etapa": "processo",
+                            "externa": False,
+                            "oculta": False,
+                            "fechada": False,
+                            "url_da_ficha": "https://rebasedev.com.br/jobs/eu/vagas/1",
+                            "vaga": {
+                                "slug": "vaga-ja-em-processo",
+                                "title": "Staff Python Engineer",
+                                "company": {"name": "GlobalTech", "slug": "globaltech"},
+                                "apply_url": "https://jobs.globaltech.io/1",
+                                "url": "https://rebasedev.com.br/jobs/vaga-ja-em-processo",
+                            },
+                        }
+                    ],
+                    "meta": {
+                        "total": 1,
+                        "por_etapa": {
+                            "guardada": 0,
+                            "aplicada": 0,
+                            "processo": 1,
+                            "oferta": 0,
+                            "encerrada": 0,
+                        },
+                    },
+                },
+            )
+        if request.url.path == "/api/v1/agent/jobs":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "slug": "senior-python-payments",
+                            "title": "Senior Python Backend Engineer",
+                            "company": {"name": "PayCo", "slug": "payco"},
+                            "apply_url": "https://boards.greenhouse.io/payco/jobs/101",
+                            "url": "https://rebasedev.com.br/jobs/senior-python-payments",
+                            "salary": "USD 7,000/mo",
+                            "hiring_models": ["pj"],
+                            "published_at": "2026-12-22",
+                            "description": "Python, FastAPI, PostgreSQL, Docker, AWS.",
+                        },
+                        {
+                            "slug": "blocked-visa-role",
+                            "title": "Onsite US Engineer",
+                            "company": {"name": "USOnly", "slug": "usonly"},
+                            "apply_url": "https://usonly.example.com/jobs/2",
+                            "url": "https://rebasedev.com.br/jobs/blocked-visa-role",
+                            "published_at": "2026-12-21",
+                            "description": "US citizenship required.",
+                        },
+                        {
+                            "slug": "manual-dismiss-role",
+                            "title": "Backend Engineer",
+                            "company": {"name": "OtherCo", "slug": "otherco"},
+                            "apply_url": "https://otherco.example.com/jobs/3",
+                            "url": "https://rebasedev.com.br/jobs/manual-dismiss-role",
+                            "published_at": "2026-12-20",
+                            "description": "Python backend.",
+                        },
+                    ],
+                    "meta": {"total": 3, "pagina": 1, "paginas": 1, "por_pagina": 20},
+                },
+            )
+        if request.method == "PUT":
+            body = json.loads(request.content.decode("utf-8")) if request.content else None
+            put_requests.append((request.url.path, body))
+            return httpx.Response(200, json={"data": {"ok": True}})
+
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "404"}})
+
+    def make_rebase() -> RebaseClient:
+        return RebaseClient(
+            api_token="rbj_mock_token",
+            transport=httpx.MockTransport(rebase_handler),
+        )
+
+    fake_llm = FakeLLMClient(fail_first_cycle=True)
+    cli_app = create_app(
+        rebase_factory=make_rebase,
+        llm_factory=lambda: fake_llm,
+    )
+    runner = CliRunner()
+    env = {
+        "FF_JOBS_DB_PATH": str(db_file),
+        "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+        "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+        "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+        "FF_JOBS_BASELINE_PATH": str(shared_baseline_file),
+        "FF_JOBS_OUTPUT_DIR": str(output_dir),
+    }
+
+    # 1. ff-jobs fetch
+    res_fetch = runner.invoke(cli_app, ["fetch", "--max-pages", "1"], env=env)
+    assert res_fetch.exit_code == 0, res_fetch.output
+
+    repository = JobRepository(db_file)
+    synced_job = repository.get_job("vaga-ja-em-processo")
+    assert synced_job is not None and synced_job.status == JobStatus.APPLIED
+
+    # 2. ff-jobs dismiss --hide-remote em uma das vagas antes do build
+    res_dismiss = runner.invoke(
+        cli_app,
+        ["dismiss", "manual-dismiss-role", "--hide-remote", "--reason", "Sem interesse"],
+        env=env,
+    )
+    assert res_dismiss.exit_code == 0, res_dismiss.output
+    dismissed_rec = repository.get_job("manual-dismiss-role")
+    assert dismissed_rec is not None and dismissed_rec.dismissed is True
+    assert ("/api/v1/eu/ocultas/manual-dismiss-role", None) in put_requests
+
+    # 3. ff-jobs index
+    res_index = runner.invoke(cli_app, ["index"], env=env)
+    assert res_index.exit_code == 0, res_index.output
+    assert evidence_file.is_file()
+
+    # 4. ff-jobs build (testa Hard-Blocker Gate em blocked-visa-role + retry 2 ciclos + 5/5 PASS)
+    res_build = runner.invoke(cli_app, ["build", "--limit", "5"], env=env)
+    assert res_build.exit_code == 0, res_build.output
+
+    blocked_rec = repository.get_job("blocked-visa-role")
+    assert blocked_rec is not None
+    assert blocked_rec.dismissed is True
+    assert blocked_rec.status == JobStatus.NEW
+    # Hard-Blocker Gate nunca chama synthesize_cv para vagas bloqueadas
+    assert all(call_slug != "blocked-visa-role" for call_slug, _ in fake_llm.synthesize_calls)
+
+    ready_rec = repository.get_job("senior-python-payments")
+    assert ready_rec is not None
+    assert ready_rec.status == JobStatus.READY_TO_APPLY
+    assert ready_rec.cv_sha256 is not None and len(ready_rec.cv_sha256) == 64
+
+    # Verifica todos os 6 artefatos obrigatórios em output/<slug>/
+    slug_dir = output_dir / "senior-python-payments"
+    for artifact_name in (
+        "vaga.json",
+        "job_spec.json",
+        "cv_data.json",
+        "cv_senior-python-payments.tex",
+        "cv_senior-python-payments.pdf",
+        "verification_report.json",
+    ):
+        assert (slug_dir / artifact_name).is_file(), f"Artefato ausente: {artifact_name}"
+
+    # Confirma que houve retry no ciclo 2 recebendo gate_errors do ciclo 1
+    payments_calls = [
+        errs for s, errs in fake_llm.synthesize_calls if s == "senior-python-payments"
+    ]
+    assert len(payments_calls) == 2
+    assert payments_calls[0] == ()
+    assert any("Kubernetes" in e for e in payments_calls[1])
+
+    # 5. ff-jobs queue --export output/fila.md
+    res_queue = runner.invoke(
+        cli_app,
+        ["queue", "--export", str(queue_md_file)],
+        env=env,
+    )
+    assert res_queue.exit_code == 0, res_queue.output
+    assert queue_md_file.is_file()
+    md_text = queue_md_file.read_text(encoding="utf-8")
+    assert "- [ ] **PayCo — Senior Python Backend Engineer**" in md_text
+    assert "https://boards.greenhouse.io/payco/jobs/101" in md_text
+
+    # 6. ff-jobs mark-applied <slug>
+    res_applied = runner.invoke(cli_app, ["mark-applied", "senior-python-payments"], env=env)
+    assert res_applied.exit_code == 0, res_applied.output
+
+    final_rec = repository.get_job("senior-python-payments")
+    assert final_rec is not None and final_rec.status == JobStatus.APPLIED
+
+    applied_puts = [
+        body for path, body in put_requests if path == "/api/v1/eu/vagas/senior-python-payments"
+    ]
+    assert len(applied_puts) == 1
+    applied_payload = applied_puts[0]
+    assert applied_payload is not None
+    assert applied_payload["etapa"] == "aplicada"
+    assert applied_payload["vez"] == "empresa"
+    assert ready_rec.cv_sha256 in applied_payload["nota"]
+    assert "versao_do_cv" not in applied_payload
+
+
+def test_build_records_failure_after_3_failed_cycles_and_preserves_logs(
+    tmp_path: Path,
+    shared_baseline_file: Path,
+) -> None:
+    repo_dir = tmp_path / "fail-repo"
+    _create_candidate_repo(repo_dir)
+    metrics_file = tmp_path / "metrics.yaml"
+    metrics_file.write_text(
+        'metrics:\n  - id: "metric:latencia-p99"\n    term: "40%"\n',
+        encoding="utf-8",
+    )
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("min_must_have_score: 0.5\n", encoding="utf-8")
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f'git_author: "maria@exemplo.com"\n'
+        f'repos:\n  - "{repo_dir.as_posix()}"\n'
+        f'business_metrics_path: "{metrics_file.as_posix()}"\n'
+        f'template_path: "{TEMPLATE_PATH.as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "jobs.db"
+    evidence_file = tmp_path / "evidence.json"
+    output_dir = tmp_path / "output"
+
+    repository = JobRepository(db_file)
+    repository.upsert_new_job(
+        slug="failing-cv-job",
+        company="FailCorp",
+        title="Backend Dev",
+        apply_url="https://failcorp.test/1",
+        raw_payload={"description": "Python, PostgreSQL, Docker"},
+    )
+
+    always_bad_llm = FakeLLMClient(always_fail=True)
+    cli_app = create_app(llm_factory=lambda: always_bad_llm)
+    runner = CliRunner()
+    env = {
+        "FF_JOBS_DB_PATH": str(db_file),
+        "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+        "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+        "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+        "FF_JOBS_BASELINE_PATH": str(shared_baseline_file),
+        "FF_JOBS_OUTPUT_DIR": str(output_dir),
+    }
+
+    assert runner.invoke(cli_app, ["index"], env=env).exit_code == 0
+    res_build = runner.invoke(cli_app, ["build", "--slug", "failing-cv-job"], env=env)
+    assert res_build.exit_code == 0, res_build.output
+
+    failed_rec = repository.get_job("failing-cv-job")
+    assert failed_rec is not None
+    assert failed_rec.status == JobStatus.NEW
+    assert failed_rec.attempts == 1
+    assert failed_rec.last_error is not None
+    assert "code:inexistente:id" in failed_rec.last_error
+    assert (output_dir / "failing-cv-job" / "build_failure.log").is_file()
+    assert len(always_bad_llm.synthesize_calls) == 3
+
+
+def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Python"],
+            "nice_to_haves": ["Docker"],
+            "detected_language": "en",
+        }
+    )
+
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer sk-test"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["response_format"]["json_schema"]["strict"] is True
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": sample_spec_json}}]},
+        )
+
+    with StructuredHTTPLLMClient(
+        provider="openai",
+        api_key="sk-test",
+        transport=httpx.MockTransport(openai_handler),
+    ) as openai_client:
+        spec = openai_client.extract_job_spec(
+            job_payload={"title": "Python Eng"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec.must_haves == ["Python"]
+        assert spec.detected_language == "en"
+
+    assert DEFAULT_GEMINI_FALLBACK_MODELS == (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-gemma-4",
+    )
+
+    seen_gemini_paths: list[str] = []
+    recorded_sleeps: list[float] = []
+    hydrogen_calls = 0
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal hydrogen_calls
+        seen_gemini_paths.append(request.url.path)
+        assert request.headers["x-goog-api-key"] == "gem-test"
+        body = json.loads(request.content.decode("utf-8"))
+        assert "$defs" not in json.dumps(body["generationConfig"]["responseJsonSchema"])
+
+        # Verifica compactação do prompt (metadados inúteis omitidos)
+        user_text = body["contents"][0]["parts"][0]["text"]
+        assert "campo_inutil_do_catalogo" not in user_text
+        if "gemma" not in request.url.path:
+            assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+        else:
+            assert "thinkingConfig" not in body["generationConfig"]
+
+        if request.url.path in (
+            "/v1beta/models/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-carbon:generateContent",
+        ):
+            # Simula 429 Free Tier com limit: 0 (avança sem sleep para o próximo da cadeia)
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded for metric: free_tier_input_token, limit: 0",
+                    }
+                },
+            )
+        if request.url.path == "/v1beta/models/gemini-4-hydrogen:generateContent":
+            hydrogen_calls += 1
+            if hydrogen_calls == 1:
+                # Simula 429 transitório com retryDelay explícito de 3.5s
+                return httpx.Response(
+                    429,
+                    json={
+                        "error": {
+                            "code": 429,
+                            "message": "Rate limit reached. Please retry in 3.5s.",
+                            "details": [{"retryDelay": "3.5s"}],
+                        }
+                    },
+                )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "raciocínio interno..."},
+                                {"text": sample_spec_json},
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    # Alias curto 'gemma-4' resolve diretamente para gemini-gemma-4
+    with create_llm_client_from_env(
+        environ={
+            "FF_JOBS_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "gem-test",
+            "FF_JOBS_LLM_MODEL": "gemma-4",
+        },
+        transport=httpx.MockTransport(gemini_handler),
+        sleep_fn=recorded_sleeps.append,
+    ) as gemma_client:
+        assert gemma_client.model == "gemini-gemma-4"
+        spec2 = gemma_client.extract_job_spec(
+            job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec2.nice_to_haves == ["Docker"]
+        assert seen_gemini_paths[-1] == "/v1beta/models/gemini-gemma-4:generateContent"
+
+    # Sem FF_JOBS_LLM_MODEL:
+    # neon (429 limit:0 -> 0 sleep) -> carbon (429 limit:0 -> 0 sleep)
+    # -> hydrogen (429 transitório -> sleep 3.5s -> 200 OK e fixa modelo em hydrogen)
+    seen_gemini_paths.clear()
+    recorded_sleeps.clear()
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(gemini_handler),
+        sleep_fn=recorded_sleeps.append,
+    ) as default_gemini:
+        assert default_gemini.model == "gemini-4-neon"
+        spec3 = default_gemini.extract_job_spec(
+            job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec3.must_haves == ["Python"]
+        assert default_gemini.model == "gemini-4-hydrogen"
+        assert recorded_sleeps == [pytest.approx(3.5)]
+        assert seen_gemini_paths == [
+            "/v1beta/models/gemini-4-neon:generateContent",
+            "/v1beta/models/gemini-4-carbon:generateContent",
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
+        ]
+
+    # Quando todos os modelos da cadeia estão com cota esgotada -> LLMQuotaExceededError
+    def all_exhausted_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"code": 429, "message": "Quota exceeded, limit: 0"}},
+        )
+
+    exhausted_paths: list[str] = []
+
+    def tracking_exhausted(request: httpx.Request) -> httpx.Response:
+        exhausted_paths.append(request.url.path)
+        return all_exhausted_handler(request)
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(tracking_exhausted),
+        sleep_fn=lambda _: None,
+    ) as exhausted_client:
+        with pytest.raises(LLMQuotaExceededError, match="gemini-gemma-4"):
+            exhausted_client.extract_job_spec(
+                job_payload={"title": "Python Eng"},
+                evidence_graph=EvidenceGraph(),
+            )
+    assert exhausted_paths == [
+        "/v1beta/models/gemini-4-neon:generateContent",
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-3.8-flash:generateContent",
+        "/v1beta/models/gemini-gemma-4:generateContent",
+    ]
+
+    with pytest.raises(LLMConfigurationError):
+        create_llm_client_from_env(environ={})
+
+
+def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "jobs.db"
+    repository = JobRepository(db_file)
+    repository.upsert_new_job("job-a", "Acme", "Eng A", "https://acme.test/a")
+    repository.upsert_new_job("job-b", "Acme", "Eng B", "https://acme.test/b")
+
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("min_must_have_score: 0.6\n", encoding="utf-8")
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f'git_author: "dev@test.com"\nrepos: []\ntemplate_path: "{TEMPLATE_PATH.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    evidence_file = tmp_path / "evidence.json"
+    evidence_file.write_text(EvidenceGraph().model_dump_json(), encoding="utf-8")
+
+    class QuotaExhaustedLLM:
+        def extract_job_spec(
+            self,
+            *,
+            job_payload: Mapping[str, Any],
+            evidence_graph: EvidenceGraph,
+        ) -> JobSpec:
+            raise LLMQuotaExceededError("Cota 429 esgotada em toda a cadeia")
+
+        def synthesize_cv(self, **kwargs: Any) -> CVData:
+            raise AssertionError("Não deveria sintetizar CV após 429")
+
+    cli_app = create_app(llm_factory=lambda: QuotaExhaustedLLM())
+    res = CliRunner().invoke(
+        cli_app,
+        ["build", "--limit", "5"],
+        env={
+            "FF_JOBS_DB_PATH": str(db_file),
+            "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+            "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+            "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+            "FF_JOBS_OUTPUT_DIR": str(tmp_path / "output"),
+        },
+    )
+    assert res.exit_code == 1
+    assert "429" in res.output
+
+    # Nenhuma vaga teve attempts incrementado por erro global de cota
+    for slug in ("job-a", "job-b"):
+        rec = repository.get_job(slug)
+        assert rec is not None
+        assert rec.attempts == 0
+        assert rec.last_error is None
+
+
+def test_ollama_local_and_private_cloud_structured_outputs_and_model_discovery() -> None:
+    assert normalize_ollama_base_url(None) == "http://localhost:11434"
+    assert normalize_ollama_base_url("0.0.0.0:11434") == "http://127.0.0.1:11434"
+    assert (
+        normalize_ollama_base_url("https://ollama.minha-cloud.internal/api/")
+        == "https://ollama.minha-cloud.internal"
+    )
+
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Go", "PostgreSQL"],
+            "nice_to_haves": ["Docker"],
+            "detected_language": "pt",
+        }
+    )
+
+    captured_auth: list[str | None] = []
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        captured_auth.append(request.headers.get("Authorization"))
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "qwen3:14b",
+                            "size": 9_000_000_000,
+                            "details": {
+                                "family": "qwen3",
+                                "parameter_size": "14B",
+                                "quantization_level": "Q4_K_M",
+                            },
+                        },
+                        {"name": "gemma4:12b", "size": 7_500_000_000, "details": {}},
+                    ]
+                },
+            )
+        if request.url.path == "/api/chat":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["stream"] is False
+            assert body["model"] == "qwen3:14b"
+            assert isinstance(body["format"], dict)
+            assert body["format"]["type"] == "object"
+            # Simula modelo de raciocínio local emitindo <think> antes do JSON
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": f"<think>analisando vaga...</think>\n{sample_spec_json}",
+                    },
+                    "done": True,
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    mock_transport = httpx.MockTransport(ollama_handler)
+
+    # 1. Descoberta de modelos via GET /api/tags
+    discovered = fetch_ollama_models(
+        base_url="https://ollama.minha-cloud.internal",
+        api_key="cloud-secret-token",
+        transport=mock_transport,
+    )
+    assert [m["name"] for m in discovered] == ["qwen3:14b", "gemma4:12b"]
+    assert captured_auth[-1] == "Bearer cloud-secret-token"
+
+    # 2. Ollama local sem API key (não exige token)
+    with create_llm_client_from_env(
+        environ={"OLLAMA_HOST": "127.0.0.1:11434"},
+        provider_override="ollama",
+        model_override="qwen3:14b",
+        transport=mock_transport,
+    ) as local_ollama:
+        assert local_ollama.provider == "ollama"
+        assert local_ollama.base_url == "http://127.0.0.1:11434"
+        spec = local_ollama.extract_job_spec(
+            job_payload={"title": "Engenheiro Go"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec.must_haves == ["Go", "PostgreSQL"]
+        assert captured_auth[-1] is None
+
+    # 3. Ollama em cloud particular com OLLAMA_API_KEY + OLLAMA_HOST
+    with create_llm_client_from_env(
+        environ={
+            "FF_JOBS_LLM_PROVIDER": "ollama",
+            "FF_JOBS_LLM_MODEL": "qwen3:14b",
+            "OLLAMA_HOST": "https://ollama.minha-cloud.internal/api",
+            "OLLAMA_API_KEY": "private-cloud-token",
+        },
+        transport=mock_transport,
+    ) as cloud_ollama:
+        assert cloud_ollama.base_url == "https://ollama.minha-cloud.internal"
+        spec_cloud = cloud_ollama.extract_job_spec(
+            job_payload={"title": "Engenheiro Go"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_cloud.detected_language == "pt"
+        assert captured_auth[-1] == "Bearer private-cloud-token"
+
+    # Sem --model lista os modelos disponíveis no servidor Ollama na mensagem de erro
+    with pytest.raises(LLMConfigurationError, match="qwen3:14b, gemma4:12b"):
+        create_llm_client_from_env(
+            environ={"FF_JOBS_LLM_PROVIDER": "ollama"},
+            transport=mock_transport,
+        )
+
+
+def test_gemini_read_timeout_retries_and_falls_back_to_next_model_in_chain() -> None:
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Python"],
+            "nice_to_haves": [],
+            "detected_language": "pt",
+        }
+    )
+    called_paths: list[str] = []
+    sleeps: list[float] = []
+
+    def timeout_on_hydrogen_handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(request.url.path)
+        if "gemini-4-neon" in request.url.path or "gemini-4-carbon" in request.url.path:
+            return httpx.Response(429, json={"error": {"message": "limit: 0"}})
+        if "gemini-4-hydrogen" in request.url.path:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": sample_spec_json}]}}]},
+        )
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(timeout_on_hydrogen_handler),
+        sleep_fn=sleeps.append,
+    ) as client:
+        spec = client.extract_job_spec(
+            job_payload={"title": "Senior Python"},
+            evidence_graph=EvidenceGraph(),
+        )
+
+    assert spec.must_haves == ["Python"]
+    # Após 1 retry de timeout em hydrogen, avança para gemini-3.8-flash e fixa nele
+    assert client.model == "gemini-3.8-flash"
+    assert sleeps == [pytest.approx(2.0)]
+    assert called_paths == [
+        "/v1beta/models/gemini-4-neon:generateContent",
+        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-4-hydrogen:generateContent",
+        "/v1beta/models/gemini-3.8-flash:generateContent",
+    ]
+
+
+def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> None:
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Python", "PostgreSQL"],
+            "nice_to_haves": ["Docker"],
+            "detected_language": "en",
+        }
+    )
+
+    assert "claude-opus-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
+    assert "claude-sonnet-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
+    assert "gpt-6.3-astra" in DEFAULT_OPENAI_FALLBACK_MODELS
+    assert "gpt-6.2-sol" in DEFAULT_OPENAI_FALLBACK_MODELS
+    assert "gpt-4.1" in DEFAULT_OPENAI_FALLBACK_MODELS
+
+    claude_models_called: list[str] = []
+
+    def claude_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        assert request.headers["x-api-key"] == "sk-ant-test"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["output_config"]["format"]["type"] == "json_schema"
+        assert body["output_config"]["format"]["schema"]["additionalProperties"] is False
+        claude_models_called.append(body["model"])
+        if body["model"] == "claude-opus-5-6":
+            return httpx.Response(529, json={"error": {"type": "overloaded_error"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_123",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "analisando..."},
+                    {"type": "text", "text": sample_spec_json},
+                ],
+            },
+        )
+
+    # 1. Auto-detecção por ANTHROPIC_API_KEY + fallback opus -> sonnet em 529
+    with create_llm_client_from_env(
+        environ={"ANTHROPIC_API_KEY": "sk-ant-test"},
+        transport=httpx.MockTransport(claude_handler),
+        sleep_fn=lambda _: None,
+    ) as claude_client:
+        assert claude_client.provider == "claude"
+        assert claude_client.model == "claude-opus-5-6"
+        spec = claude_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec.must_haves == ["Python", "PostgreSQL"]
+        assert claude_client.model == "claude-sonnet-5-6"
+        assert claude_models_called == ["claude-opus-5-6", "claude-sonnet-5-6"]
+
+    # 2. Aliases explícitos ('sonnet' e 'opus') + alias de provedor 'anthropic'
+    with create_llm_client_from_env(
+        environ={"CLAUDE_API_KEY": "sk-ant-test"},
+        provider_override="anthropic",
+        model_override="sonnet",
+        transport=httpx.MockTransport(claude_handler),
+    ) as sonnet_client:
+        assert sonnet_client.provider == "claude"
+        assert sonnet_client.model == "claude-sonnet-5-6"
+        spec_s = sonnet_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_s.detected_language == "en"
+
+    # 3. OpenAI: alias 'sol', fallback de modelo e retry sem temperature em HTTP 400
+    openai_calls: list[tuple[str, bool]] = []
+
+    def openai_fallback_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        openai_calls.append((body["model"], "temperature" in body))
+        if body["model"] == "gpt-6.3-astra":
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        if body["model"] == "gpt-6.2-sol" and "temperature" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unsupported parameter: temperature"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": sample_spec_json}}]},
+        )
+
+    with create_llm_client_from_env(
+        environ={"OPENAI_API_KEY": "sk-openai-test"},
+        transport=httpx.MockTransport(openai_fallback_handler),
+        sleep_fn=lambda _: None,
+    ) as openai_client:
+        assert openai_client.model == "gpt-6.3-astra"
+        spec_o = openai_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_o.must_haves == ["Python", "PostgreSQL"]
+        assert openai_client.model == "gpt-6.2-sol"
+        assert openai_calls == [
+            ("gpt-6.3-astra", True),
+            ("gpt-6.2-sol", True),
+            ("gpt-6.2-sol", False),
+        ]
+
+    # 4. Catálogo + subcomando CLI `ff-jobs models` lista Claude (Opus/Sonnet) e OpenAI
+    all_ids = {m.model_id for m in list_supported_models()}
+    assert {"claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.3-astra", "gpt-6.2-sol"} <= all_ids
+
+    res_models = CliRunner().invoke(create_app(), ["models"])
+    assert res_models.exit_code == 0, res_models.output
+    assert "claude-opus-5-6" in res_models.output
+    assert "claude-sonnet-5-6" in res_models.output
+    assert "gpt-6.3-astra" in res_models.output
+    assert "gpt-6.2-sol" in res_models.output

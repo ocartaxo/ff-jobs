@@ -1,0 +1,312 @@
+"""Orquestrador fail-closed do pipeline de build por vaga (`NEW` -> `READY_TO_APPLY`)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import ValidationError
+
+from ff_jobs.config import DEFAULT_OUTPUT_DIR
+from ff_jobs.db import JobRecord, JobRepository, JobStatus
+from ff_jobs.llm import (
+    LLMClient,
+    LLMConfigurationError,
+    LLMError,
+    LLMQuotaExceededError,
+)
+from ff_jobs.render import write_cv_tex
+from ff_jobs.schemas import CVData, EvidenceGraph
+from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
+from ff_jobs.verify import DEFAULT_BASELINE_PATH, verify_cv
+
+MAX_BUILD_CYCLES = 3
+
+OutcomeKind = Literal["READY_TO_APPLY", "DISMISSED", "FAILED"]
+
+
+@dataclass(frozen=True, slots=True)
+class JobBuildOutcome:
+    """Resultado auditável do processamento de uma vaga `NEW`."""
+
+    slug: str
+    company: str
+    title: str
+    outcome: OutcomeKind
+    match_score: float
+    must_have_coverage: float
+    cycles_used: int
+    pdf_path: Path | None = None
+    pdf_sha256: str | None = None
+    reason: str | None = None
+
+
+def _compose_job_payload(job: JobRecord) -> dict[str, Any]:
+    payload = dict(job.raw_payload)
+    payload.setdefault("slug", job.slug)
+    payload.setdefault("company", job.company)
+    payload.setdefault("title", job.title)
+    payload.setdefault("apply_url", job.apply_url)
+    payload.setdefault("rebase_url", job.rebase_url)
+    if job.salary is not None:
+        payload.setdefault("salary", job.salary)
+    if job.hiring_models:
+        payload.setdefault("hiring_models", list(job.hiring_models))
+    if job.published_at is not None:
+        payload.setdefault("published_at", job.published_at)
+    return payload
+
+
+def _extract_searchable_job_text(job: JobRecord, payload: Mapping[str, Any]) -> str:
+    pieces = [
+        job.title,
+        job.company,
+        str(payload.get("description") or ""),
+        str(payload.get("description_md") or ""),
+    ]
+    return "\n".join(p for p in pieces if p)
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def process_new_job(
+    *,
+    job: JobRecord,
+    repository: JobRepository,
+    llm_client: LLMClient,
+    evidence_graph: EvidenceGraph,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    template_path: Path | str = DEFAULT_TEMPLATE_RELPATH,
+    baseline_path: Path | str = DEFAULT_BASELINE_PATH,
+    min_must_have_score: float = 0.60,
+    hard_exclusions: Sequence[str] = (),
+    candidate_context: Mapping[str, Any] | None = None,
+    max_cycles: int = MAX_BUILD_CYCLES,
+) -> JobBuildOutcome:
+    """Processa uma vaga `NEW` aplicando Hard-Blocker Gate e loop fail-closed de até 3 ciclos."""
+    if job.status != JobStatus.NEW:
+        raise ValueError(
+            f"A vaga {job.slug!r} está em estado {job.status.value} (esperado NEW)."
+        )
+
+    resolved_output_root = Path(output_dir)
+    job_dir = resolved_output_root / job.slug
+    job_payload = _compose_job_payload(job)
+
+    try:
+        job_spec = llm_client.extract_job_spec(
+            job_payload=job_payload,
+            evidence_graph=evidence_graph,
+        )
+    except (LLMConfigurationError, LLMQuotaExceededError):
+        raise
+    except (LLMError, ValidationError, ValueError) as exc:
+        err_msg = f"Falha ao extrair JobSpec via LLM: {exc}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "build_failure.log").write_text(err_msg + "\n", encoding="utf-8")
+        repository.record_build_failure(job.slug, err_msg[:1000])
+        return JobBuildOutcome(
+            slug=job.slug,
+            company=job.company,
+            title=job.title,
+            outcome="FAILED",
+            match_score=0.0,
+            must_have_coverage=0.0,
+            cycles_used=0,
+            reason=err_msg,
+        )
+
+    searchable_text = _extract_searchable_job_text(job, job_payload)
+    decision = job_spec.evaluate_cutoff(
+        evidence_graph,
+        min_must_have_score=min_must_have_score,
+        hard_exclusions=hard_exclusions,
+        job_text=searchable_text,
+    )
+
+    # Hard-Blocker Gate: descarta imediatamente sem gastar tokens gerando CV
+    if not decision.approved:
+        reason = "; ".join(decision.reasons)
+        repository.mark_dismissed(job.slug, reason=reason)
+        return JobBuildOutcome(
+            slug=job.slug,
+            company=job.company,
+            title=job.title,
+            outcome="DISMISSED",
+            match_score=round(decision.weighted_score, 4),
+            must_have_coverage=round(decision.must_have_coverage, 4),
+            cycles_used=0,
+            reason=reason,
+        )
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(job_dir / "vaga.json", job_payload)
+    _write_json(job_dir / "job_spec.json", job_spec.model_dump(mode="json"))
+
+    tex_path = job_dir / f"cv_{job.slug}.tex"
+    pdf_path = job_dir / f"cv_{job.slug}.pdf"
+    report_path = job_dir / "verification_report.json"
+
+    gate_errors: list[str] = []
+    previous_cv: CVData | None = None
+    cycle_logs: list[dict[str, Any]] = []
+
+    for cycle in range(1, max_cycles + 1):
+        try:
+            cv_data = llm_client.synthesize_cv(
+                job_payload=job_payload,
+                job_spec=job_spec,
+                evidence_graph=evidence_graph,
+                candidate_context=candidate_context,
+                gate_errors=gate_errors,
+                previous_cv_data=previous_cv,
+            )
+        except (LLMConfigurationError, LLMQuotaExceededError):
+            raise
+        except (LLMError, ValidationError, ValueError) as exc:
+            err_line = f"Ciclo {cycle}: falha na síntese/schema de CVData: {exc}"
+            gate_errors = [err_line]
+            cycle_logs.append({"cycle": cycle, "stage": "synthesize_cv", "errors": gate_errors})
+            continue
+
+        previous_cv = cv_data
+        _write_json(job_dir / "cv_data.json", cv_data.model_dump(mode="json"))
+
+        try:
+            write_cv_tex(cv_data, tex_path, template_path=template_path)
+        except ValueError as exc:
+            err_line = f"Ciclo {cycle}: falha ao renderizar .tex: {exc}"
+            gate_errors = [err_line]
+            cycle_logs.append({"cycle": cycle, "stage": "render_cv_tex", "errors": gate_errors})
+            continue
+
+        report = verify_cv(
+            cv_data=cv_data,
+            tex_path=tex_path,
+            evidence_graph=evidence_graph,
+            template_path=template_path,
+            baseline_path=baseline_path,
+            output_pdf_path=pdf_path,
+            report_path=report_path,
+        )
+
+        if report.passed:
+            pdf_sha256 = report.sha256.get("cv_pdf")
+            if not pdf_sha256 or not pdf_path.is_file():
+                raise RuntimeError("Invariante violado: 5/5 PASS sem PDF ou sha256 gerado.")
+
+            score = round(decision.weighted_score, 4)
+            repository.mark_ready_to_apply(
+                slug=job.slug,
+                match_score=score,
+                tex_path=tex_path,
+                pdf_path=pdf_path,
+                sha256=pdf_sha256,
+            )
+            return JobBuildOutcome(
+                slug=job.slug,
+                company=job.company,
+                title=job.title,
+                outcome="READY_TO_APPLY",
+                match_score=score,
+                must_have_coverage=round(decision.must_have_coverage, 4),
+                cycles_used=cycle,
+                pdf_path=pdf_path,
+                pdf_sha256=pdf_sha256,
+            )
+
+        gate_errors = [
+            f"Gate {gate.gate} ({gate.name}): {err}"
+            for gate in report.gates
+            if not gate.passed
+            for err in gate.errors
+        ]
+        cycle_logs.append(
+            {
+                "cycle": cycle,
+                "stage": "verify_cv",
+                "passed_gates": report.passed_gates,
+                "errors": gate_errors,
+            }
+        )
+        _write_json(job_dir / f"verification_cycle_{cycle}.json", report.to_json_dict())
+
+    failure_summary = "; ".join(gate_errors)[:1000] or f"Falha nos gates após {max_cycles} ciclos."
+    _write_json(job_dir / "build_failure.log.json", {"slug": job.slug, "cycles": cycle_logs})
+    (job_dir / "build_failure.log").write_text(
+        json.dumps({"slug": job.slug, "cycles": cycle_logs}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    repository.record_build_failure(job.slug, failure_summary)
+    return JobBuildOutcome(
+        slug=job.slug,
+        company=job.company,
+        title=job.title,
+        outcome="FAILED",
+        match_score=round(decision.weighted_score, 4),
+        must_have_coverage=round(decision.must_have_coverage, 4),
+        cycles_used=max_cycles,
+        reason=failure_summary,
+    )
+
+
+def build_pending_jobs(
+    *,
+    jobs: Sequence[JobRecord],
+    repository: JobRepository,
+    llm_client: LLMClient,
+    evidence_graph: EvidenceGraph,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    template_path: Path | str = DEFAULT_TEMPLATE_RELPATH,
+    baseline_path: Path | str = DEFAULT_BASELINE_PATH,
+    min_must_have_score: float = 0.60,
+    hard_exclusions: Sequence[str] = (),
+    candidate_context: Mapping[str, Any] | None = None,
+    max_cycles: int = MAX_BUILD_CYCLES,
+) -> list[JobBuildOutcome]:
+    """Processa um lote de vagas `NEW` isolando falhas por vaga sem interromper o lote."""
+    outcomes: list[JobBuildOutcome] = []
+    for job in jobs:
+        try:
+            outcome = process_new_job(
+                job=job,
+                repository=repository,
+                llm_client=llm_client,
+                evidence_graph=evidence_graph,
+                output_dir=output_dir,
+                template_path=template_path,
+                baseline_path=baseline_path,
+                min_must_have_score=min_must_have_score,
+                hard_exclusions=hard_exclusions,
+                candidate_context=candidate_context,
+                max_cycles=max_cycles,
+            )
+        except (LLMConfigurationError, LLMQuotaExceededError):
+            raise
+        except Exception as exc:
+            err_msg = f"Erro inesperado no pipeline para {job.slug!r}: {exc}"
+            job_dir = Path(output_dir) / job.slug
+            job_dir.mkdir(parents=True, exist_ok=True)
+            (job_dir / "build_failure.log").write_text(err_msg + "\n", encoding="utf-8")
+            repository.record_build_failure(job.slug, err_msg[:1000])
+            outcome = JobBuildOutcome(
+                slug=job.slug,
+                company=job.company,
+                title=job.title,
+                outcome="FAILED",
+                match_score=0.0,
+                must_have_coverage=0.0,
+                cycles_used=0,
+                reason=err_msg,
+            )
+        outcomes.append(outcome)
+    return outcomes

@@ -1,0 +1,385 @@
+"""Schemas Pydantic v2 estritos (`extra="forbid"`) para evidências, triagem e currículo."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Annotated, Literal
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
+
+MAX_EXPERIENCES = 3
+MAX_PROJECTS = 3
+MAX_PROJECT_SUMMARY_CHARS = 150
+
+# Sinônimos lexicais estritos da MESMA tecnologia/pacote (nunca infere frameworks distintos)
+_LEXICAL_SYNONYMS: dict[str, str] = {
+    "postgresql": "postgres",
+    "postgres": "postgres",
+    "golang": "go",
+    "node.js": "nodejs",
+    "nodejs": "nodejs",
+    "k8s": "kubernetes",
+    "c++": "cpp",
+    "cpp": "cpp",
+    "c#": "csharp",
+    "csharp": "csharp",
+    "pyyaml": "pyyaml",
+    "pymupdf": "pymupdf",
+    "fitz": "pymupdf",
+    "scikit-learn": "scikit-learn",
+    "sklearn": "scikit-learn",
+    "beautifulsoup4": "beautifulsoup4",
+    "bs4": "beautifulsoup4",
+    "pillow": "pillow",
+    "google cloud": "gcp",
+    "google cloud platform": "gcp",
+    "amazon web services": "aws",
+    "ci/cd": "ci-cd",
+    "cicd": "ci-cd",
+}
+
+
+def normalize_term(raw: str) -> str:
+    """Normaliza termo técnico para lookup determinístico sem inferência semântica."""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in _LEXICAL_SYNONYMS:
+        return _LEXICAL_SYNONYMS[cleaned]
+    collapsed = re.sub(r"[\s_]+", "-", cleaned)
+    if collapsed in _LEXICAL_SYNONYMS:
+        return _LEXICAL_SYNONYMS[collapsed]
+    return collapsed
+
+
+def _require_non_blank(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("O campo textual não pode ser vazio ou conter apenas espaços.")
+    return stripped
+
+
+NonBlankStr = Annotated[str, AfterValidator(_require_non_blank)]
+
+
+class StrictSchema(BaseModel):
+    """Classe base Pydantic v2 estrita com `extra='forbid'` e imutabilidade."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        validate_default=True,
+    )
+
+
+class EvidenceItem(StrictSchema):
+    """Evidência atômica verificável no código autoral ou declarada em métricas de negócio."""
+
+    id: NonBlankStr
+    term: NonBlankStr
+    source_type: Literal["code_authored", "declared_metric"]
+    pointer: NonBlankStr
+    repo: str | None = None
+    verified_import: StrictBool
+
+    @model_validator(mode="after")
+    def _validate_code_authored_invariants(self) -> EvidenceItem:
+        if self.source_type == "code_authored":
+            if self.repo is None or not self.repo.strip():
+                raise ValueError("Itens 'code_authored' exigem o campo 'repo' preenchido.")
+            if not self.verified_import:
+                raise ValueError(
+                    "Itens 'code_authored' no grafo final exigem 'verified_import=True'."
+                )
+        return self
+
+
+class EvidenceGraph(StrictSchema):
+    """Grafo completo de evidências com hashes de cache e lookup indexado."""
+
+    repos_head_sha: dict[str, str] = Field(default_factory=dict)
+    metrics_sha256: str | None = None
+    git_author: str | None = None
+    items: list[EvidenceItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _ensure_unique_ids(self) -> EvidenceGraph:
+        seen: set[str] = set()
+        for item in self.items:
+            if item.id in seen:
+                raise ValueError(f"ID de evidência duplicado no EvidenceGraph: {item.id!r}")
+            seen.add(item.id)
+        return self
+
+    def get_by_id(self, evidence_id: str) -> EvidenceItem | None:
+        """Retorna o `EvidenceItem` correspondente a `evidence_id`, ou `None`."""
+        target = evidence_id.strip()
+        for item in self.items:
+            if item.id == target:
+                return item
+        return None
+
+    def has_id(self, evidence_id: str) -> bool:
+        """Verifica se `evidence_id` existe no grafo."""
+        return self.get_by_id(evidence_id) is not None
+
+    def find_by_term(
+        self,
+        term: str,
+        *,
+        only_code_authored: bool = False,
+    ) -> list[EvidenceItem]:
+        """Busca todas as evidências cujo termo normalizado coincide com `term`."""
+        target = normalize_term(term)
+        if not target:
+            return []
+        matches: list[EvidenceItem] = []
+        for item in self.items:
+            if only_code_authored and item.source_type != "code_authored":
+                continue
+            if normalize_term(item.term) == target:
+                matches.append(item)
+        return matches
+
+    def has_term(self, term: str, *, only_code_authored: bool = False) -> bool:
+        """Indica se `term` possui cobertura comprovada no grafo."""
+        return bool(self.find_by_term(term, only_code_authored=only_code_authored))
+
+
+class CutoffDecision(StrictSchema):
+    """Decisão determinística do Hard-Blocker Gate sobre uma vaga."""
+
+    approved: StrictBool
+    must_have_coverage: float
+    weighted_score: float
+    matched_must_haves: list[str] = Field(default_factory=list)
+    missing_must_haves: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class JobSpec(StrictSchema):
+    """Decomposição estruturada dos requisitos da vaga para triagem e corte."""
+
+    hard_blockers: list[NonBlankStr] = Field(default_factory=list)
+    must_haves: list[NonBlankStr] = Field(default_factory=list)
+    nice_to_haves: list[NonBlankStr] = Field(default_factory=list)
+    detected_language: Literal["pt", "en"] = "pt"
+
+    @field_validator("detected_language", mode="before")
+    @classmethod
+    def _normalize_language(cls, value: object) -> object:
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in ("pt", "pt-br", "portuguese", "portugues", "português"):
+                return "pt"
+            if lowered in ("en", "en-us", "en-gb", "english", "ingles", "inglês"):
+                return "en"
+        return value
+
+    def _dedup_requirements(self, reqs: Sequence[str]) -> list[str]:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for req in reqs:
+            norm = normalize_term(req)
+            if norm and norm not in seen:
+                seen.add(norm)
+                ordered.append(req.strip())
+        return ordered
+
+    def must_have_coverage(self, graph: EvidenceGraph) -> float:
+        """Calcula deterministicamente a fração `[0.0, 1.0]` de `must_haves` cobertos pelo grafo."""
+        unique_must = self._dedup_requirements(self.must_haves)
+        if not unique_must:
+            return 1.0
+        matched = sum(1 for req in unique_must if graph.has_term(req))
+        return matched / len(unique_must)
+
+    def weighted_match_score(self, graph: EvidenceGraph) -> float:
+        """Calcula score ponderado (`must_haves` peso 2, `nice_to_haves` peso 1)."""
+        unique_must = self._dedup_requirements(self.must_haves)
+        unique_nice = self._dedup_requirements(self.nice_to_haves)
+        total_weight = 2 * len(unique_must) + len(unique_nice)
+        if total_weight == 0:
+            return 1.0
+        matched_weight = 2 * sum(1 for req in unique_must if graph.has_term(req)) + sum(
+            1 for req in unique_nice if graph.has_term(req)
+        )
+        return matched_weight / total_weight
+
+    def evaluate_cutoff(
+        self,
+        graph: EvidenceGraph,
+        *,
+        min_must_have_score: float = 0.60,
+        hard_exclusions: Sequence[str] = (),
+        job_text: str = "",
+    ) -> CutoffDecision:
+        """Aplica o Hard-Blocker Gate e retorna a decisão auditável de corte."""
+        if not 0.0 <= min_must_have_score <= 1.0:
+            raise ValueError("O parâmetro 'min_must_have_score' deve estar entre 0.0 e 1.0.")
+
+        unique_must = self._dedup_requirements(self.must_haves)
+        matched_must = [req for req in unique_must if graph.has_term(req)]
+        missing_must = [req for req in unique_must if not graph.has_term(req)]
+        coverage = 1.0 if not unique_must else len(matched_must) / len(unique_must)
+        weighted = self.weighted_match_score(graph)
+
+        reasons: list[str] = []
+        for blocker in self.hard_blockers:
+            reasons.append(f"Hard blocker: {blocker}")
+
+        if job_text and hard_exclusions:
+            lowered_text = job_text.lower()
+            for exclusion in hard_exclusions:
+                cleaned_exc = exclusion.strip()
+                if cleaned_exc and cleaned_exc.lower() in lowered_text:
+                    reasons.append(f"Hard exclusion detectada no anúncio: {cleaned_exc}")
+
+        if coverage < min_must_have_score:
+            reasons.append(
+                f"Cobertura de must_haves insuficiente: {coverage:.2f} < {min_must_have_score:.2f}"
+            )
+
+        return CutoffDecision(
+            approved=len(reasons) == 0,
+            must_have_coverage=coverage,
+            weighted_score=weighted,
+            matched_must_haves=matched_must,
+            missing_must_haves=missing_must,
+            reasons=reasons,
+        )
+
+
+class CVContactItem(StrictSchema):
+    """Item individual da barra de contatos em `\\cvheader`."""
+
+    label: NonBlankStr
+    url: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _clean_optional_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped if stripped else None
+
+
+class CVHeader(StrictSchema):
+    """Slot de cabeçalho (`\\cvheader{Nome}{Contatos}`)."""
+
+    full_name: NonBlankStr
+    contacts: list[CVContactItem] = Field(min_length=1)
+
+
+class CVSkillItem(StrictSchema):
+    """Tecnologia/competência na seção Habilidades com `evidence_ref` obrigatório."""
+
+    name: NonBlankStr
+    evidence_ref: NonBlankStr
+    highlight: StrictBool = True
+
+
+class CVSkillCategory(StrictSchema):
+    """Linha (`\\item`) de habilidades agrupadas por afinidade e separadas por `\\cvsep`."""
+
+    category: str | None = None
+    items: list[CVSkillItem] = Field(min_length=1)
+
+
+class CVBullet(StrictSchema):
+    """Bullet de experiência profissional com `evidence_ref` obrigatório."""
+
+    text: NonBlankStr
+    evidence_ref: NonBlankStr
+    highlights: list[NonBlankStr] = Field(default_factory=list)
+    supporting_evidence_refs: list[NonBlankStr] = Field(default_factory=list)
+
+
+class CVExperience(StrictSchema):
+    """Slot de experiência profissional (`\\cvjob` + `cvitemize`)."""
+
+    role: NonBlankStr
+    company: NonBlankStr
+    location: NonBlankStr
+    period: NonBlankStr
+    bullets: list[CVBullet] = Field(min_length=1, max_length=6)
+
+
+class CVEducation(StrictSchema):
+    """Slot de formação acadêmica (`\\cveducation{#1}{#2}{#3}{#4}`)."""
+
+    degree: NonBlankStr
+    institution: NonBlankStr
+    period: NonBlankStr
+    details: str = ""
+
+
+class CVProject(StrictSchema):
+    """Slot de projeto (`\\cvproject{#1}{#2}{#3}{#4}`) com resumo <= 150 caracteres."""
+
+    name: NonBlankStr
+    summary: NonBlankStr
+    url: str = ""
+    link_label: str = "GitHub"
+    evidence_ref: NonBlankStr
+    highlights: list[NonBlankStr] = Field(default_factory=list)
+    supporting_evidence_refs: list[NonBlankStr] = Field(default_factory=list)
+
+    @field_validator("summary")
+    @classmethod
+    def _validate_summary_length_and_single_line(cls, value: str) -> str:
+        if "\n" in value or "\r" in value:
+            raise ValueError(
+                "O resumo do projeto deve conter uma única frase sem quebras de linha."
+            )
+        if len(value) > MAX_PROJECT_SUMMARY_CHARS:
+            raise ValueError(
+                f"O resumo do projeto excede {MAX_PROJECT_SUMMARY_CHARS} caracteres "
+                f"(tamanho={len(value)})."
+            )
+        return value
+
+
+class CVData(StrictSchema):
+    """Representação intermediária estrita aderente aos slots de `templates/ats_optmized.tex`."""
+
+    language: Literal["pt", "en"] = "pt"
+    header: CVHeader
+    summary: NonBlankStr
+    summary_highlights: list[NonBlankStr] = Field(default_factory=list)
+    skills: list[CVSkillCategory] = Field(min_length=1, max_length=6)
+    experiences: list[CVExperience] = Field(
+        default_factory=list,
+        max_length=MAX_EXPERIENCES,
+    )
+    education: list[CVEducation] = Field(min_length=1, max_length=3)
+    projects: list[CVProject] = Field(
+        default_factory=list,
+        max_length=MAX_PROJECTS,
+    )
+    unsupported_requirements: list[NonBlankStr] = Field(default_factory=list)
+
+    def all_evidence_refs(self) -> tuple[str, ...]:
+        """Retorna todos os `evidence_ref` referenciados em skills, bullets e projetos."""
+        refs: list[str] = []
+        for category in self.skills:
+            for skill in category.items:
+                refs.append(skill.evidence_ref)
+        for exp in self.experiences:
+            for bullet in exp.bullets:
+                refs.append(bullet.evidence_ref)
+                refs.extend(bullet.supporting_evidence_refs)
+        for proj in self.projects:
+            refs.append(proj.evidence_ref)
+            refs.extend(proj.supporting_evidence_refs)
+        return tuple(refs)

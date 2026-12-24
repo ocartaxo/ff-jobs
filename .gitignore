@@ -1,2 +1,50 @@
+# Antigravity / MCP local secrets
 .agents/mcp_config.json
 
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Local user configuration (keep *.example.yaml tracked)
+config/filters.yaml
+config/sources.yaml
+config/business_metrics.yaml
+config/business_metrics.json
+
+# Runtime state & generated artifacts
+data/
+output/
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# LaTeX auxiliary & build artifacts
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex
+*.synctex.gz
+*.toc
+*.vrb
+*.xdv

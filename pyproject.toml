@@ -1,0 +1,50 @@
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "ff-jobs"
+version = "0.1.0"
+description = "CLI local determinístico e fail-closed para triagem no Rebase Jobs e geração de currículos LaTeX/PDF."
+readme = "README.md"
+requires-python = ">=3.12,<4.0"
+license = "MIT"
+dependencies = [
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "jinja2>=3.1.4",
+    "typer>=0.12.3",
+    "rich>=13.7.1",
+    "pymupdf>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "ruff>=0.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2.0",
+    "ruff>=0.5.0",
+]
+
+[project.scripts]
+ff-jobs = "ff_jobs.cli:app"
+
+[tool.poetry]
+packages = [{ include = "ff_jobs", from = "src" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
