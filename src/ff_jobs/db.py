@@ -647,7 +647,13 @@ class JobRepository:
             )
             return self._require_job_in_tx(conn, slug)
 
-    def mark_dismissed(self, slug: str, reason: str | None = None) -> JobRecord:
+    def mark_dismissed(
+        self,
+        slug: str,
+        reason: str | None = None,
+        *,
+        match_score: float | None = None,
+    ) -> JobRecord:
         """Marca `dismissed = 1` preservando o `status` atual."""
         now = self._now_iso()
         with self.transaction() as conn:
@@ -656,11 +662,29 @@ class JobRepository:
                 """
                 UPDATE jobs
                 SET dismissed = 1,
+                    match_score = COALESCE(?, match_score),
                     last_error = COALESCE(?, last_error),
                     updated_at = ?
                 WHERE slug = ?
                 """,
-                (reason, now, slug),
+                (match_score, reason, now, slug),
+            )
+            return self._require_job_in_tx(conn, slug)
+
+    def reopen_dismissed(self, slug: str) -> JobRecord:
+        """Reabre uma vaga descartada (`dismissed = 0`), limpando `last_error`."""
+        now = self._now_iso()
+        with self.transaction() as conn:
+            self._require_job_in_tx(conn, slug)
+            conn.execute(
+                """
+                UPDATE jobs
+                SET dismissed = 0,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE slug = ?
+                """,
+                (now, slug),
             )
             return self._require_job_in_tx(conn, slug)
 

@@ -88,6 +88,8 @@ _CANONICAL_DISPLAY_NAMES: dict[str, str] = {
     "psycopg": "PostgreSQL",
     "psycopg2": "PostgreSQL",
     "psycopg2-binary": "PostgreSQL",
+    "asyncpg": "PostgreSQL",
+    "aiopg": "PostgreSQL",
     "pgx": "PostgreSQL",
     "redis": "Redis",
     "kafka": "Kafka",
@@ -96,6 +98,7 @@ _CANONICAL_DISPLAY_NAMES: dict[str, str] = {
     "terraform": "Terraform",
     "aws": "AWS",
     "boto3": "AWS",
+    "botocore": "AWS",
     "gcp": "GCP",
     "azure": "Azure",
     "go": "Go",
@@ -106,7 +109,69 @@ _CANONICAL_DISPLAY_NAMES: dict[str, str] = {
     "react": "React",
     "nextjs": "Next.js",
     "next": "Next.js",
+    "spring-boot": "Spring Boot",
+    "spring-security": "Spring Security",
+    "jpa": "JPA",
+    "junit": "JUnit",
+    "mockito": "Mockito",
+    "mockk": "MockK",
+    "testcontainers": "Testcontainers",
+    "flyway": "Flyway",
+    "resilience4j": "Resilience4j",
+    "openapi": "OpenAPI",
+    "wiremock": "WireMock",
+    "archunit": "ArchUnit",
+    "oauth2": "OAuth2",
+    "jwt": "JWT",
+    "jackson": "Jackson",
+    "mapstruct": "MapStruct",
+    "amazon-s3": "Amazon S3",
 }
+
+# Mapeamento determinístico de artefatos Maven/Gradle efetivamente importados para termos canônicos
+_JVM_EXACT_CANONICAL_TERMS: dict[str, tuple[str, ...]] = {
+    "spring-boot-starter-data-jpa": ("Spring Boot", "JPA"),
+    "spring-boot-starter-security": ("Spring Boot", "Spring Security"),
+    "spring-security-test": ("Spring Security",),
+    "spring-boot-starter-oauth2-resource-server": ("Spring Boot", "Spring Security", "OAuth2"),
+    "spring-boot-starter-oauth2-client": ("Spring Boot", "Spring Security", "OAuth2"),
+    "spring-boot-testcontainers": ("Spring Boot", "Testcontainers"),
+    "spring-boot-starter-data-redis": ("Spring Boot", "Redis"),
+    "spring-kafka": ("Kafka",),
+    "kafka-clients": ("Kafka",),
+    "jedis": ("Redis",),
+    "lettuce-core": ("Redis",),
+    "flyway-database-postgresql": ("Flyway", "PostgreSQL"),
+    "flyway-core": ("Flyway",),
+    "postgresql": ("PostgreSQL",),
+    "junit-jupiter": ("JUnit",),
+    "junit-jupiter-api": ("JUnit",),
+    "junit-jupiter-engine": ("JUnit",),
+    "mockito-junit-jupiter": ("Mockito",),
+    "mockito-core": ("Mockito",),
+    "mockk": ("MockK",),
+    "springmockk": ("MockK",),
+    "wiremock-standalone": ("WireMock",),
+    "wiremock": ("WireMock",),
+    "archunit-junit5": ("ArchUnit",),
+    "archunit": ("ArchUnit",),
+    "jjwt-api": ("JWT",),
+    "jjwt-jackson": ("JWT",),
+    "jackson-module-kotlin": ("Jackson",),
+    "jackson-databind": ("Jackson",),
+    "mapstruct": ("MapStruct",),
+    "jakarta.validation-api": ("Bean Validation",),
+}
+
+_JVM_PREFIX_CANONICAL_TERMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("spring-boot-", ("Spring Boot",)),
+    ("resilience4j-", ("Resilience4j",)),
+    ("springdoc-openapi", ("OpenAPI",)),
+    ("testcontainers", ("Testcontainers",)),
+    ("flyway-", ("Flyway",)),
+    ("junit-", ("JUnit",)),
+    ("mockito-", ("Mockito",)),
+)
 
 _DOCKER_BASE_IMAGE_TECH: dict[str, str] = {
     "python": "Python",
@@ -733,6 +798,33 @@ def _match_manifest_dep_to_import(
     return None
 
 
+def _expand_manifest_canonical_terms(
+    dep: _ManifestDependency,
+    matched_term: str,
+) -> tuple[str, ...]:
+    """Expande artefatos verificados (ex.: Maven/Gradle) em termos canônicos estritos."""
+    if dep.ecosystem != "jvm":
+        return (matched_term,)
+
+    parts = dep.raw_name.lower().split(":")
+    group_id = parts[0] if parts else ""
+    artifact_id = parts[1] if len(parts) > 1 else parts[0]
+
+    if group_id.startswith("software.amazon.awssdk") or group_id.startswith("com.amazonaws"):
+        if artifact_id == "s3" or artifact_id == "aws-java-sdk-s3":
+            return ("AWS", "Amazon S3")
+        return ("AWS",)
+
+    if artifact_id in _JVM_EXACT_CANONICAL_TERMS:
+        return _JVM_EXACT_CANONICAL_TERMS[artifact_id]
+
+    for prefix, canonicals in _JVM_PREFIX_CANONICAL_TERMS:
+        if artifact_id.startswith(prefix):
+            return canonicals
+
+    return (matched_term,)
+
+
 def _index_single_repo(repo_path: Path, git_author: str) -> dict[str, EvidenceItem]:
     repo_name = repo_path.name
     repo_slug = _slugify_id_part(repo_name)
@@ -816,18 +908,19 @@ def _index_single_repo(repo_path: Path, git_author: str) -> dict[str, EvidenceIt
         if matched is None:
             continue
         term, import_ptr = matched
-        ev_id = f"code:{repo_slug}:{_slugify_id_part(term)}"
-        items_by_id.setdefault(
-            ev_id,
-            EvidenceItem(
-                id=ev_id,
-                term=term,
-                source_type="code_authored",
-                pointer=f"{import_ptr}|manifest:{dep.manifest_relpath}",
-                repo=repo_name,
-                verified_import=True,
-            ),
-        )
+        for canonical_term in _expand_manifest_canonical_terms(dep, term):
+            ev_id = f"code:{repo_slug}:{_slugify_id_part(canonical_term)}"
+            items_by_id.setdefault(
+                ev_id,
+                EvidenceItem(
+                    id=ev_id,
+                    term=canonical_term,
+                    source_type="code_authored",
+                    pointer=f"{import_ptr}|manifest:{dep.manifest_relpath}",
+                    repo=repo_name,
+                    verified_import=True,
+                ),
+            )
 
     return items_by_id
 

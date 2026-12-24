@@ -38,6 +38,7 @@ from ff_jobs.schemas import (
     CVSkillCategory,
     CVSkillItem,
     EvidenceGraph,
+    EvidenceItem,
     JobSpec,
 )
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
@@ -1190,3 +1191,75 @@ def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> N
     assert "claude-sonnet-5-6" in res_models.output
     assert "gpt-6.3-astra" in res_models.output
     assert "gpt-6.2-sol" in res_models.output
+
+
+def test_extract_job_spec_sends_candidate_profile_to_avoid_false_hard_blockers() -> None:
+    captured_payload: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_json = body["contents"][0]["parts"][0]["text"]
+        captured_payload.update(json.loads(user_json))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "hard_blockers": [],
+                                            "must_haves": ["Java", "Spring Boot"],
+                                            "nice_to_haves": ["AWS"],
+                                            "detected_language": "en",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    graph = EvidenceGraph(
+        items=[
+            EvidenceItem(
+                id="code:repo:java",
+                term="Java",
+                source_type="code_authored",
+                pointer="commit:abc|file:App.java",
+                repo="repo",
+                verified_import=True,
+            ),
+            EvidenceItem(
+                id="metric:en",
+                term="Inglês Avançado (C1)",
+                source_type="declared_metric",
+                pointer="business_metrics.yaml:metrics[0]",
+                repo=None,
+                verified_import=False,
+            ),
+        ]
+    )
+    candidate_context = {
+        "experiences": [{"location": "Remoto (Brasil)", "company": "Acme", "role": "SWE"}],
+    }
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        model_override="gemini-4-hydrogen",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        spec = client.extract_job_spec(
+            job_payload={"title": "Senior Java Engineer (Brazil)"},
+            evidence_graph=graph,
+            candidate_context=candidate_context,
+        )
+
+    assert spec.hard_blockers == []
+    assert captured_payload["candidate_verified_terms"] == ["Java"]
+    assert captured_payload["candidate_profile"]["locations"] == ["Remoto (Brasil)"]
+    assert "Inglês Avançado (C1)" in captured_payload["candidate_profile"]["declared_facts"]

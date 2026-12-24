@@ -44,8 +44,49 @@ _LEXICAL_SYNONYMS: dict[str, str] = {
     "google cloud": "gcp",
     "google cloud platform": "gcp",
     "amazon web services": "aws",
+    "aws s3": "amazon-s3",
+    "s3": "amazon-s3",
     "ci/cd": "ci-cd",
     "cicd": "ci-cd",
+    "springboot": "spring-boot",
+    "spring boot": "spring-boot",
+    "spring-boot": "spring-boot",
+    "spring security": "spring-security",
+    "spring-security": "spring-security",
+    "junit5": "junit",
+    "junit 5": "junit",
+    "junit-5": "junit",
+    "junit": "junit",
+    "jakarta persistence": "jpa",
+    "spring data jpa": "jpa",
+    "hibernate/jpa": "jpa",
+    "openapi": "openapi",
+    "swagger": "openapi",
+    "openapi/swagger": "openapi",
+    "oauth 2.0": "oauth2",
+    "oauth-2.0": "oauth2",
+    "oauth 2": "oauth2",
+    "oauth-2": "oauth2",
+    "oauth2": "oauth2",
+    "rest": "rest-api",
+    "rest api": "rest-api",
+    "rest apis": "rest-api",
+    "restful api": "rest-api",
+    "restful apis": "rest-api",
+    "apis rest": "rest-api",
+    "python 3": "python",
+    "python3": "python",
+    "java 8": "java",
+    "java 11": "java",
+    "java 17": "java",
+    "java 21": "java",
+    "java 8+": "java",
+    "java 11+": "java",
+    "java 17+": "java",
+    "java 21+": "java",
+    "microsservicos": "microservices",
+    "microsserviços": "microservices",
+    "microservices": "microservices",
 }
 
 
@@ -246,8 +287,15 @@ class JobSpec(StrictSchema):
                     reasons.append(f"Hard exclusion detectada no anúncio: {cleaned_exc}")
 
         if coverage < min_must_have_score:
+            detail_parts: list[str] = []
+            if matched_must:
+                detail_parts.append(f"matched: {', '.join(matched_must[:8])}")
+            if missing_must:
+                detail_parts.append(f"missing: {', '.join(missing_must[:8])}")
+            detail_suffix = f" ({'; '.join(detail_parts)})" if detail_parts else ""
             reasons.append(
-                f"Cobertura de must_haves insuficiente: {coverage:.2f} < {min_must_have_score:.2f}"
+                f"Cobertura de must_haves insuficiente: "
+                f"{coverage:.2f} < {min_must_have_score:.2f}{detail_suffix}"
             )
 
         return CutoffDecision(

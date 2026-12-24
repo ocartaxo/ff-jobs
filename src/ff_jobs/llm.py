@@ -347,6 +347,7 @@ class LLMClient(Protocol):
         *,
         job_payload: Mapping[str, Any],
         evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
     ) -> JobSpec:
         """Analisa o anúncio da vaga e retorna `JobSpec` estrito."""
 
@@ -462,25 +463,82 @@ def _compact_evidence_items(evidence_graph: EvidenceGraph) -> list[dict[str, Any
     return items
 
 
+def _compact_candidate_profile(
+    candidate_context: Mapping[str, Any] | None,
+    evidence_graph: EvidenceGraph,
+) -> dict[str, Any]:
+    """Extrai perfil enxuto do candidato (localização e fatos) para evitar falsos blockers."""
+    profile: dict[str, Any] = {}
+    if isinstance(candidate_context, Mapping):
+        locations: list[str] = []
+        experiences = candidate_context.get("experiences")
+        if isinstance(experiences, list):
+            for exp in experiences:
+                if isinstance(exp, Mapping):
+                    loc = exp.get("location")
+                    if isinstance(loc, str) and loc.strip() and loc.strip() not in locations:
+                        locations.append(loc.strip())
+        if locations:
+            profile["locations"] = locations
+
+        education = candidate_context.get("education")
+        if isinstance(education, list):
+            edu_summaries = [
+                f"{e.get('degree', '')} - {e.get('institution', '')}".strip(" -")
+                for e in education
+                if isinstance(e, Mapping)
+            ]
+            edu_summaries = [s for s in edu_summaries if s]
+            if edu_summaries:
+                profile["education"] = edu_summaries
+
+    declared_facts = [
+        item.term for item in evidence_graph.items if item.source_type == "declared_metric"
+    ]
+    if declared_facts:
+        profile["declared_facts"] = declared_facts
+
+    return profile
+
+
 def _build_job_spec_prompts(
     job_payload: Mapping[str, Any],
     evidence_graph: EvidenceGraph,
+    candidate_context: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
-    known_terms = sorted({item.term for item in evidence_graph.items})
+    known_terms = sorted(
+        {item.term for item in evidence_graph.items if item.source_type == "code_authored"}
+    )
+    candidate_profile = _compact_candidate_profile(candidate_context, evidence_graph)
     system_prompt = (
         "Você é um analisador técnico determinístico de vagas de engenharia de software. "
         "Extraia exclusivamente em JSON aderente ao schema JobSpec:\n"
-        "- hard_blockers: restrições eliminatórias explícitas (ex.: cidadania/visto obrigatório "
-        "fora do Brasil, trabalho presencial exclusivo fora do país, stack incompatível).\n"
-        "- must_haves: tecnologias e competências obrigatórias.\n"
-        "- nice_to_haves: diferenciais técnicos.\n"
+        "- hard_blockers: liste APENAS barreiras eliminatórias reais que INCOMPATIBILIZAM a vaga "
+        "com o perfil do candidato em candidate_profile (ex.: cidadania/visto/residência "
+        "obrigatória fora do Brasil/LATAM como 'US citizen only' ou 'must reside in US/EU', "
+        "trabalho presencial exclusivo fora da cidade do candidato, ou idioma exigido que o "
+        "candidato não possui). NUNCA inclua em hard_blockers requisitos que o candidato já "
+        "atende (ex.: residir no Brasil/LATAM, trabalhar remoto do Brasil, proficiência em "
+        "inglês quando o perfil declara Inglês avançado/C1, ou requisitos técnicos/anos de "
+        "experiência). Se não houver barreira incompatível com o candidato, retorne lista vazia.\n"
+        "- must_haves: lista concisa de tecnologias e competências técnicas ATÔMICAS e "
+        "obrigatórias (1 a 3 palavras por item, sem frases longas, sem 'X+ years of', sem "
+        "soft skills, sem idioma e sem localização). Sempre que um requisito técnico "
+        "corresponder a um termo em candidate_verified_terms, USE EXATAMENTE o mesmo nome "
+        "listado em candidate_verified_terms (ex.: 'Python', 'Java', 'Kotlin', 'Spring Boot', "
+        "'PostgreSQL', 'SQL', 'AWS', 'Docker', 'Terraform').\n"
+        "- nice_to_haves: diferenciais técnicos atômicos (mesma regra de granularidade e uso "
+        "dos nomes de candidate_verified_terms).\n"
         "- detected_language: 'pt' ou 'en' conforme o idioma predominante do anúncio."
     )
+    user_payload: dict[str, Any] = {
+        "job": _compact_job_payload(job_payload),
+        "candidate_verified_terms": known_terms,
+    }
+    if candidate_profile:
+        user_payload["candidate_profile"] = candidate_profile
     user_prompt = json.dumps(
-        {
-            "job": _compact_job_payload(job_payload),
-            "candidate_verified_terms": known_terms,
-        },
+        user_payload,
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -1192,8 +1250,13 @@ class StructuredHTTPLLMClient:
         *,
         job_payload: Mapping[str, Any],
         evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
     ) -> JobSpec:
-        sys_prompt, usr_prompt = _build_job_spec_prompts(job_payload, evidence_graph)
+        sys_prompt, usr_prompt = _build_job_spec_prompts(
+            job_payload,
+            evidence_graph,
+            candidate_context=candidate_context,
+        )
         return self._call_structured(
             schema_name="job_spec",
             model_cls=JobSpec,

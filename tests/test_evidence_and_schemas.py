@@ -473,3 +473,85 @@ def test_pydantic_strict_cv_data_rejects_long_project_extra_fields_and_limits() 
     kwargs_4_exps["experiences"] = [sample_exp] * 4
     with pytest.raises(ValidationError):
         CVData(**kwargs_4_exps)  # type: ignore[arg-type]
+
+
+def test_jvm_canonical_evidence_mapping_and_cutoff_diagnostics(tmp_path: Path) -> None:
+    repo = tmp_path / "spring-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True, text=True)
+
+    (repo / "pom.xml").write_text(
+        """
+<project>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-postgresql</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>s3</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo / "App.kt").write_text(
+        """
+import org.springframework.boot.autoconfigure.SpringBootApplication
+import org.junit.jupiter.api.Test
+import org.flywaydb.core.Flyway
+import software.amazon.awssdk.services.s3.S3Client
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".", author_name="Candidato", author_email="candidato@exemplo.com")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: spring boot service",
+        author_name="Candidato",
+        author_email="candidato@exemplo.com",
+    )
+
+    graph = build_evidence_graph(
+        git_author="candidato@exemplo.com",
+        repos=[repo],
+        output_path=tmp_path / "graph.json",
+    )
+    for expected in (
+        "Kotlin",
+        "Spring Boot",
+        "JPA",
+        "JUnit",
+        "Flyway",
+        "PostgreSQL",
+        "AWS",
+        "Amazon S3",
+    ):
+        assert graph.has_term(expected, only_code_authored=True), f"Faltou {expected}"
+
+    # Sinônimos lexicais estritos da mesma tecnologia casam sem inferência entre frameworks
+    assert graph.has_term("SpringBoot")
+    assert graph.has_term("JUnit 5")
+    assert graph.has_term("Spring Data JPA")
+    assert graph.has_term("AWS S3")
+
+    spec = JobSpec(must_haves=["Kotlin", "Spring Boot", "Kafka", "Kubernetes"])
+    decision = spec.evaluate_cutoff(graph, min_must_have_score=0.60)
+    assert decision.approved is False
+    assert decision.must_have_coverage == pytest.approx(0.5)
+    assert "matched: Kotlin, Spring Boot" in decision.reasons[0]
+    assert "missing: Kafka, Kubernetes" in decision.reasons[0]
