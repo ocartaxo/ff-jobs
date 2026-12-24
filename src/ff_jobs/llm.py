@@ -61,7 +61,9 @@ DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-gemma-4",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
 )
 
 DEFAULT_CLAUDE_FALLBACK_MODELS: Final[tuple[str, ...]] = (
@@ -93,9 +95,13 @@ _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
     "gemini-hydrogen": "gemini-4-hydrogen",
     "helium": "gemini-helium",
     "gemini-helium": "gemini-helium",
-    "gemma": "gemini-gemma-4",
-    "gemma-4": "gemini-gemma-4",
-    "gemini-gemma-4": "gemini-gemma-4",
+    "flash-lite": "gemini-3.5-flash-lite",
+    "3.5-flash-lite": "gemini-3.5-flash-lite",
+    "gemma": "gemma-4-31b-it",
+    "gemma-4": "gemma-4-31b-it",
+    "gemma-4-31b": "gemma-4-31b-it",
+    "gemma-4-26b": "gemma-4-26b-a4b-it",
+    "gemini-gemma-4": "gemma-4-31b-it",
 }
 
 _CLAUDE_MODEL_ALIASES: Final[dict[str, str]] = {
@@ -139,7 +145,22 @@ SUPPORTED_MODELS: Final[
         ),
         SupportedModelInfo("gemini", "gemini-3.8-flash", (), "Workhorse rápido Gemini 3.8"),
         SupportedModelInfo(
-            "gemini", "gemini-gemma-4", ("gemma", "gemma-4"), "Fallback leve Gemma 4"
+            "gemini",
+            "gemini-3.5-flash-lite",
+            ("flash-lite",),
+            "Fallback econômico Gemini 3.5 Flash Lite",
+        ),
+        SupportedModelInfo(
+            "gemini",
+            "gemma-4-31b-it",
+            ("gemma", "gemma-4", "gemma-4-31b"),
+            "Fallback aberto Gemma 4 31B hospedado",
+        ),
+        SupportedModelInfo(
+            "gemini",
+            "gemma-4-26b-a4b-it",
+            ("gemma-4-26b",),
+            "Fallback leve Gemma 4 26B MoE hospedado",
         ),
     ),
     "claude": (
@@ -667,6 +688,7 @@ class StructuredHTTPLLMClient:
         self._max_retries_timeout = max(0, max_retries_timeout)
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
         self._explicit_model = bool(model and model.strip())
+        self._unusable_models: set[str] = set()
 
         default_http_timeout = httpx.Timeout(
             DEFAULT_LLM_READ_TIMEOUT,
@@ -802,6 +824,13 @@ class StructuredHTTPLLMClient:
             attempt_429 += 1
             self._sleep_fn(delay)
 
+    def _build_candidate_models(self, fallback_chain: tuple[str, ...]) -> tuple[str, ...]:
+        if self._explicit_model:
+            return (self.model,)
+        ordered = (self.model, *(m for m in fallback_chain if m != self.model))
+        usable = tuple(m for m in ordered if m not in self._unusable_models)
+        return usable or ordered
+
     def _call_structured(
         self,
         *,
@@ -817,20 +846,13 @@ class StructuredHTTPLLMClient:
         )
 
         if self.provider == "openai":
-            candidate_models: tuple[str, ...] = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_OPENAI_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            candidate_models = self._build_candidate_models(DEFAULT_OPENAI_FALLBACK_MODELS)
             response: httpx.Response | None = None
-            tried_models: list[str] = []
+            tried_details: list[str] = []
             last_timeout_err: LLMConfigurationError | None = None
+            last_429_response: httpx.Response | None = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 request_body: dict[str, Any] = {
                     "model": candidate_model,
                     "temperature": effective_temperature,
@@ -851,6 +873,7 @@ class StructuredHTTPLLMClient:
                     resp = self._post_with_retry_429("/chat/completions", request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
@@ -860,27 +883,38 @@ class StructuredHTTPLLMClient:
                     no_temp_body = {k: v for k, v in request_body.items() if k != "temperature"}
                     resp = self._post_with_retry_429("/chat/completions", no_temp_body)
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia OpenAI ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor OpenAI.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor OpenAI-compatível (429; modelos "
-                    f"tentados: [{models_info}]): {response.text[:1200]}"
+                    f"tentados: [{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor "
                     f"OpenAI-compatível (modelos tentados: [{models_info}]): "
@@ -888,8 +922,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
-                    f"{response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -901,20 +935,13 @@ class StructuredHTTPLLMClient:
         elif self.provider == "claude":
             # Anthropic Messages API (/v1/messages) com Structured Outputs via output_config.format
             claude_schema = to_strict_json_schema(model_cls)
-            candidate_models = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_CLAUDE_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            candidate_models = self._build_candidate_models(DEFAULT_CLAUDE_FALLBACK_MODELS)
             response = None
-            tried_models = []
+            tried_details = []
             last_timeout_err = None
+            last_429_response = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 request_body = {
                     "model": candidate_model,
                     "max_tokens": self._max_tokens,
@@ -933,31 +960,43 @@ class StructuredHTTPLLMClient:
                     resp = self._post_with_retry_429("/v1/messages", request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504, 529) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia Claude ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Claude.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor Claude (429; modelos tentados: "
-                    f"[{models_info}]): {response.text[:1200]}"
+                    f"[{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor Claude "
                     f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
@@ -965,7 +1004,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor Claude: {response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor Claude "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -1042,20 +1082,13 @@ class StructuredHTTPLLMClient:
             }
             if temperature_override is not None:
                 base_gen_config["temperature"] = effective_temperature
-            candidate_models: tuple[str, ...] = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_GEMINI_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            candidate_models = self._build_candidate_models(DEFAULT_GEMINI_FALLBACK_MODELS)
             response = None
-            tried_models: list[str] = []
-            last_timeout_err: LLMConfigurationError | None = None
+            tried_details = []
+            last_timeout_err = None
+            last_429_response = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 gen_config = dict(base_gen_config)
                 if self.thinking_level and "gemma" not in candidate_model.lower():
                     gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
@@ -1070,6 +1103,7 @@ class StructuredHTTPLLMClient:
                     resp = self._post_with_retry_429(model_path, request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
@@ -1086,27 +1120,38 @@ class StructuredHTTPLLMClient:
                     }
                     resp = self._post_with_retry_429(model_path, fallback_body)
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia Gemini ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Gemini.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor Gemini (429; modelos tentados: "
-                    f"[{models_info}]): {response.text[:1200]}"
+                    f"[{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor Gemini "
                     f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
@@ -1114,7 +1159,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor Gemini "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:

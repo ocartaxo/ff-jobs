@@ -9,6 +9,7 @@ from typing import Annotated, Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.table import Table
 
 from ff_jobs import __version__
@@ -63,6 +64,11 @@ from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
 from ff_jobs.schemas import EmailCategory, EvidenceGraph
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
+
+
+def _print_error(err_console: Console, title: str, detail: object) -> None:
+    """Imprime erro em destaque sem interpretar `[...]` da mensagem como markup Rich."""
+    err_console.print(f"[bold red]{escape_markup(title)}:[/bold red] {escape_markup(str(detail))}")
 
 
 def _version_callback(value: bool) -> None:
@@ -216,7 +222,7 @@ def create_app(
                 force=force,
             )
         except (FileNotFoundError, ValueError) as exc:
-            err_console.print(f"[bold red]Erro no index:[/bold red] {exc}")
+            _print_error(err_console, "Erro no index", exc)
             raise typer.Exit(code=1) from exc
 
         code_count = sum(1 for item in result.graph.items if item.source_type == "code_authored")
@@ -317,7 +323,7 @@ def create_app(
                     if not page_res.has_next:
                         break
         except (FileNotFoundError, ValueError, RebaseError, FFJobsDBError) as exc:
-            err_console.print(f"[bold red]Erro no fetch:[/bold red] {exc}")
+            _print_error(err_console, "Erro no fetch", exc)
             raise typer.Exit(code=1) from exc
 
         console.print(
@@ -465,7 +471,7 @@ def create_app(
                     candidate_context=candidate_context,
                 )
         except (FileNotFoundError, ValueError, LLMError, FFJobsDBError) as exc:
-            err_console.print(f"[bold red]Erro no build:[/bold red] {exc}")
+            _print_error(err_console, "Erro no build", exc)
             raise typer.Exit(code=1) from exc
 
         table = Table(title="Resultado do Build (ff-jobs)")
@@ -584,7 +590,7 @@ def create_app(
                         proximo_passo="Aguardar retorno da empresa",
                     )
         except (FFJobsDBError, RebaseError, ValueError) as exc:
-            err_console.print(f"[bold red]Erro em mark-applied:[/bold red] {exc}")
+            _print_error(err_console, "Erro em mark-applied", exc)
             raise typer.Exit(code=1) from exc
 
         sync_msg = "apenas SQLite (--no-sync)" if no_sync else "SQLite + Rebase sincronizados"
@@ -623,7 +629,7 @@ def create_app(
                 with _managed_ctx(resolved_rebase_factory()) as rebase_client:
                     rebase_client.hide_job(slug)
         except (FFJobsDBError, RebaseError, ValueError) as exc:
-            err_console.print(f"[bold red]Erro em dismiss:[/bold red] {exc}")
+            _print_error(err_console, "Erro em dismiss", exc)
             raise typer.Exit(code=1) from exc
 
         remote_msg = " + ocultada no Rebase" if hide_remote else ""
@@ -668,7 +674,7 @@ def create_app(
             try:
                 models = fetch_ollama_models(base_url=resolved_url, api_key=api_key)
             except LLMError as exc:
-                err_console.print(f"[bold red]Erro ao consultar Ollama:[/bold red] {exc}")
+                _print_error(err_console, "Erro ao consultar Ollama", exc)
                 raise typer.Exit(code=1) from exc
 
             table = Table(title=f"Modelos Ollama em {resolved_url} ({len(models)})")
@@ -701,7 +707,7 @@ def create_app(
             try:
                 normalized = normalize_provider_name(raw_prov)
             except LLMError as exc:
-                err_console.print(f"[bold red]Erro em models:[/bold red] {exc}")
+                _print_error(err_console, "Erro em models", exc)
                 raise typer.Exit(code=1) from exc
             if normalized == "ollama":
                 selected_filter = None
@@ -872,7 +878,7 @@ def create_app(
             RebaseError,
             FFJobsDBError,
         ) as exc:
-            err_console.print(f"[bold red]Erro em inbox-sync:[/bold red] {exc}")
+            _print_error(err_console, "Erro em inbox-sync", exc)
             raise typer.Exit(code=1) from exc
 
         mode_label = "DRY-RUN (sem escrita)" if report.dry_run else "sincronização concluída"
@@ -977,7 +983,7 @@ def create_app(
                     version_suffix=version_suffix,
                 )
         except (FileNotFoundError, ValueError, LLMError, FFJobsDBError) as exc:
-            err_console.print(f"[bold red]Erro em inbox-replay:[/bold red] {exc}")
+            _print_error(err_console, "Erro em inbox-replay", exc)
             raise typer.Exit(code=1) from exc
 
         console.print(
@@ -1025,7 +1031,7 @@ def create_app(
             if export_path is not None:
                 export_funnel_metrics(metrics, export_path, as_json=as_json)
         except (ValueError, FFJobsDBError) as exc:
-            err_console.print(f"[bold red]Erro em stats:[/bold red] {exc}")
+            _print_error(err_console, "Erro em stats", exc)
             raise typer.Exit(code=1) from exc
 
         if as_json:
@@ -1155,9 +1161,10 @@ def create_app(
                 parsed_category = EmailCategory(category.strip().upper())
             except ValueError as exc:
                 valid = ", ".join(c.value for c in EmailCategory)
-                err_console.print(
-                    f"[bold red]Categoria inválida:[/bold red] {category!r} "
-                    f"(válidas: {valid})."
+                _print_error(
+                    err_console,
+                    "Categoria inválida",
+                    f"{category!r} (válidas: {valid}).",
                 )
                 raise typer.Exit(code=1) from exc
 
@@ -1173,7 +1180,7 @@ def create_app(
             )
             messages_map = {m.message_id: m for m in repository.list_email_messages()}
         except (ValueError, FFJobsDBError) as exc:
-            err_console.print(f"[bold red]Erro em events:[/bold red] {exc}")
+            _print_error(err_console, "Erro em events", exc)
             raise typer.Exit(code=1) from exc
 
         table = Table(title=f"Eventos de Recrutamento ({len(events_list)})")

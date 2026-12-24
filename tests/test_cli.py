@@ -631,7 +631,9 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         "gemini-4-carbon",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-gemma-4",
+        "gemini-3.5-flash-lite",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
     )
 
     seen_gemini_paths: list[str] = []
@@ -697,7 +699,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
             },
         )
 
-    # Alias curto 'gemma-4' resolve diretamente para gemini-gemma-4
+    # Alias curto 'gemma-4' e legado 'gemini-gemma-4' resolvem para 'gemma-4-31b-it'
     with create_llm_client_from_env(
         environ={
             "FF_JOBS_LLM_PROVIDER": "gemini",
@@ -707,13 +709,24 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         transport=httpx.MockTransport(gemini_handler),
         sleep_fn=recorded_sleeps.append,
     ) as gemma_client:
-        assert gemma_client.model == "gemini-gemma-4"
+        assert gemma_client.model == "gemma-4-31b-it"
         spec2 = gemma_client.extract_job_spec(
             job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec2.nice_to_haves == ["Docker"]
-        assert seen_gemini_paths[-1] == "/v1beta/models/gemini-gemma-4:generateContent"
+        assert seen_gemini_paths[-1] == "/v1beta/models/gemma-4-31b-it:generateContent"
+
+    with create_llm_client_from_env(
+        environ={
+            "FF_JOBS_LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "gem-test",
+            "FF_JOBS_LLM_MODEL": "gemini-gemma-4",
+        },
+        transport=httpx.MockTransport(gemini_handler),
+        sleep_fn=recorded_sleeps.append,
+    ) as legacy_gemma_client:
+        assert legacy_gemma_client.model == "gemma-4-31b-it"
 
     # Sem FF_JOBS_LLM_MODEL:
     # neon (429 limit:0 -> 0 sleep) -> carbon (429 limit:0 -> 0 sleep)
@@ -758,7 +771,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         transport=httpx.MockTransport(tracking_exhausted),
         sleep_fn=lambda _: None,
     ) as exhausted_client:
-        with pytest.raises(LLMQuotaExceededError, match="gemini-gemma-4"):
+        with pytest.raises(LLMQuotaExceededError, match="gemma-4-26b-a4b-it \\(HTTP 429\\)"):
             exhausted_client.extract_job_spec(
                 job_payload={"title": "Python Eng"},
                 evidence_graph=EvidenceGraph(),
@@ -768,8 +781,76 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         "/v1beta/models/gemini-4-carbon:generateContent",
         "/v1beta/models/gemini-4-hydrogen:generateContent",
         "/v1beta/models/gemini-3.8-flash:generateContent",
-        "/v1beta/models/gemini-gemma-4:generateContent",
+        "/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "/v1beta/models/gemma-4-31b-it:generateContent",
+        "/v1beta/models/gemma-4-26b-a4b-it:generateContent",
     ]
+
+    # Se modelos anteriores derem 429 e apenas o último der 404, não mascara como 404
+    def mixed_429_and_trailing_404(request: httpx.Request) -> httpx.Response:
+        if "gemma-4-26b-a4b-it" in request.url.path:
+            return httpx.Response(404, json={"error": {"code": 404, "message": "not found"}})
+        if "gemini-3.8-flash" in request.url.path:
+            return httpx.Response(503, json={"error": {"code": 503, "message": "high demand"}})
+        return httpx.Response(429, json={"error": {"code": 429, "message": "limit: 0"}})
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(mixed_429_and_trailing_404),
+        sleep_fn=lambda _: None,
+    ) as mixed_client:
+        with pytest.raises(LLMQuotaExceededError) as exc_info:
+            mixed_client.extract_job_spec(
+                job_payload={"title": "Python Eng"},
+                evidence_graph=EvidenceGraph(),
+            )
+        err_text = str(exc_info.value)
+        assert "gemini-4-neon (HTTP 429)" in err_text
+        assert "gemini-3.8-flash (HTTP 503)" in err_text
+        assert "gemma-4-26b-a4b-it (HTTP 404)" in err_text
+
+    # Modelos com cota irrecuperável (limit: 0) não são reconsultados na chamada seguinte
+    session_paths: list[str] = []
+    hydrogen_ok_once = False
+
+    def multi_call_session_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal hydrogen_ok_once
+        session_paths.append(request.url.path)
+        if "gemini-4-neon" in request.url.path or "gemini-4-carbon" in request.url.path:
+            return httpx.Response(429, json={"error": {"code": 429, "message": "limit: 0"}})
+        if "gemini-4-hydrogen" in request.url.path:
+            if not hydrogen_ok_once:
+                hydrogen_ok_once = True
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": sample_spec_json}]}}]},
+                )
+            return httpx.Response(503, json={"error": {"code": 503, "message": "high demand"}})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": sample_spec_json}]}}]},
+        )
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        transport=httpx.MockTransport(multi_call_session_handler),
+        sleep_fn=lambda _: None,
+    ) as session_client:
+        session_client.extract_job_spec(
+            job_payload={"title": "Job 1"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert session_client.model == "gemini-4-hydrogen"
+        session_paths.clear()
+        session_client.extract_job_spec(
+            job_payload={"title": "Job 2"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert session_client.model == "gemini-3.8-flash"
+        assert session_paths == [
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+        ]
 
     with pytest.raises(LLMConfigurationError):
         create_llm_client_from_env(environ={})
@@ -800,7 +881,10 @@ def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
             job_payload: Mapping[str, Any],
             evidence_graph: EvidenceGraph,
         ) -> JobSpec:
-            raise LLMQuotaExceededError("Cota 429 esgotada em toda a cadeia")
+            raise LLMQuotaExceededError(
+                "Cota 429 esgotada (modelos tentados: [gemini-4-neon (HTTP 429), "
+                "gemma-4-31b-it (HTTP 429)])"
+            )
 
         def synthesize_cv(self, **kwargs: Any) -> CVData:
             raise AssertionError("Não deveria sintetizar CV após 429")
@@ -819,6 +903,9 @@ def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
     )
     assert res.exit_code == 1
     assert "429" in res.output
+    # Garante que Rich não engole `[...]` como tag de markup na saída de erro da CLI
+    normalized_output = " ".join(res.output.split())
+    assert "[gemini-4-neon (HTTP 429), gemma-4-31b-it (HTTP 429)]" in normalized_output
 
     # Nenhuma vaga teve attempts incrementado por erro global de cota
     for slug in ("job-a", "job-b"):
