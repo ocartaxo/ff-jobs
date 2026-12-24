@@ -33,6 +33,7 @@ TEMPLATE_PATH = REPO_ROOT / DEFAULT_TEMPLATE_RELPATH
 def sample_evidence_graph() -> EvidenceGraph:
     return EvidenceGraph(
         repos_head_sha={"/repos/ff-jobs": "deadbeef1234567890"},
+        repos_urls={"ff-jobs": "https://github.com/mariaclarasilva/fastledger"},
         metrics_sha256="11" * 32,
         git_author="maria@exemplo.com",
         items=[
@@ -92,6 +93,14 @@ def sample_evidence_graph() -> EvidenceGraph:
                 repo=None,
                 verified_import=False,
             ),
+            EvidenceItem(
+                id="metric:idioma-en",
+                term="Inglês Avançado (C1)",
+                source_type="declared_metric",
+                pointer="business_metrics.yaml:metrics[1]",
+                repo=None,
+                verified_import=False,
+            ),
         ],
     )
 
@@ -113,9 +122,12 @@ def valid_cv_data() -> CVData:
             ],
         ),
         summary=(
-            "Engenheira de Software Sênior com 8+ anos construindo serviços backend resilientes "
-            "em Python e FastAPI sobre AWS, com modelagem relacional em PostgreSQL, containers "
-            "Docker e suítes automatizadas com pytest."
+            "Engenheira de Software Sênior com 8+ anos de experiência projetando, escalando e "
+            "operando serviços backend resilientes em Python e FastAPI na AWS, com modelagem "
+            "relacional em PostgreSQL, empacotamento em containers Docker e suítes de testes "
+            "automatizados com pytest. Histórico comprovado em arquitetura de APIs financeiras "
+            "críticas, otimização de latência p99 em 38%, redução de custos operacionais em "
+            "R$ 150k/ano e entregas orientadas a qualidade e resultados."
         ),
         summary_highlights=["Python", "FastAPI", "AWS", "PostgreSQL", "Docker", "pytest"],
         skills=[
@@ -133,6 +145,7 @@ def valid_cv_data() -> CVData:
                     CVSkillItem(name="PostgreSQL", evidence_ref="code:ff-jobs:postgresql"),
                     CVSkillItem(name="Docker", evidence_ref="code:ff-jobs:docker"),
                     CVSkillItem(name="AWS", evidence_ref="code:ff-jobs:aws"),
+                    CVSkillItem(name="Inglês Avançado (C1)", evidence_ref="metric:idioma-en"),
                 ],
             ),
         ],
@@ -217,6 +230,10 @@ def test_escape_latex_all_special_chars_and_render_determinism(valid_cv_data: CV
     first_tex = render_cv_tex(valid_cv_data, template_path=TEMPLATE_PATH)
     second_tex = render_cv_tex(valid_cv_data, template_path=TEMPLATE_PATH)
     assert first_tex.encode("utf-8") == second_tex.encode("utf-8")
+    assert (
+        r"\cvlink{https://github.com/mariaclarasilva/fastledger}"
+        r"{{\color[HTML]{3B82F6}(GitHub)}}"
+    ) in first_tex
 
     tpl_preamble, _ = extract_preamble_and_body(TEMPLATE_PATH.read_text(encoding="utf-8"))
     cv_preamble, _ = extract_preamble_and_body(first_tex)
@@ -394,3 +411,79 @@ def test_write_cv_tex_refuses_writing_inside_templates_directory(valid_cv_data: 
             TEMPLATE_PATH.parent / "proibido.tex",
             template_path=TEMPLATE_PATH,
         )
+
+
+def test_verify_cv_enforces_summary_length_experience_bullets_english_skills_and_project_url(
+    tmp_path: Path,
+    valid_cv_data: CVData,
+    sample_evidence_graph: EvidenceGraph,
+    shared_baseline_path: Path,
+) -> None:
+    # Viola simultaneamente os 4 novos critérios de qualidade fail-closed:
+    # 1) summary curto (< 400 chars), 2) inglês e skill sinérgica ausentes em Skills,
+    # 3) experiência com apenas 1 bullet (< 2), 4) projeto sem URL do repositório GitHub
+    bad_skills = [
+        CVSkillCategory(
+            category="Backend",
+            items=[CVSkillItem(name="Python", evidence_ref="code:ff-jobs:python")],
+        )
+    ]
+    bad_exp = valid_cv_data.experiences[0].model_copy(
+        update={"bullets": [valid_cv_data.experiences[0].bullets[0]]}
+    )
+    bad_proj = valid_cv_data.projects[0].model_copy(update={"url": ""})
+    bad_cv = valid_cv_data.model_copy(
+        update={
+            "summary": "Engenheira Python com foco em APIs escaláveis.",
+            "skills": bad_skills,
+            "experiences": [bad_exp],
+            "projects": [bad_proj],
+        }
+    )
+
+    tex_path = write_cv_tex(bad_cv, tmp_path / "cv_quality_fail.tex", template_path=TEMPLATE_PATH)
+    report = verify_cv(
+        cv_data=bad_cv,
+        tex_path=tex_path,
+        evidence_graph=sample_evidence_graph,
+        template_path=TEMPLATE_PATH,
+        baseline_path=shared_baseline_path,
+        required_skills=["Python", "AWS"],
+    )
+
+    assert report.passed is False
+    gate1 = report.gates[0]
+    assert gate1.passed is False
+    assert any("entre 400 e 600" in err for err in gate1.errors)
+    assert any("entre 2 e 5 bullets" in err for err in gate1.errors)
+    assert any("AWS" in err and "sinergia" in err for err in gate1.errors)
+    assert any("proficiência em inglês" in err for err in gate1.errors)
+    assert any("URL do repositório" in err for err in gate1.errors)
+
+    # Em currículo em inglês, 'English (C1)' casa com 'Inglês Avançado (C1)' no grafo
+    en_skills = [
+        CVSkillCategory(
+            category="Backend & Cloud",
+            items=[
+                CVSkillItem(name="Python", evidence_ref="code:ff-jobs:python"),
+                CVSkillItem(name="FastAPI", evidence_ref="code:ff-jobs:fastapi"),
+                CVSkillItem(name="PostgreSQL", evidence_ref="code:ff-jobs:postgresql"),
+                CVSkillItem(name="Docker", evidence_ref="code:ff-jobs:docker"),
+                CVSkillItem(name="AWS", evidence_ref="code:ff-jobs:aws"),
+                CVSkillItem(name="pytest", evidence_ref="code:ff-jobs:pytest"),
+                CVSkillItem(name="English (C1)", evidence_ref="metric:idioma-en"),
+            ],
+        )
+    ]
+    en_cv = valid_cv_data.model_copy(update={"language": "en", "skills": en_skills})
+    en_tex = write_cv_tex(en_cv, tmp_path / "cv_en_valid.tex", template_path=TEMPLATE_PATH)
+    en_report = verify_cv(
+        cv_data=en_cv,
+        tex_path=en_tex,
+        evidence_graph=sample_evidence_graph,
+        template_path=TEMPLATE_PATH,
+        baseline_path=shared_baseline_path,
+        required_skills=["Python", "AWS"],
+    )
+    assert en_report.passed is True, [g for g in en_report.gates if not g.passed]
+    assert en_report.gates[3].details["summary_lines"] <= 5

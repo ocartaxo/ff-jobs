@@ -18,9 +18,10 @@ from ff_jobs.llm import (
     LLMConfigurationError,
     LLMError,
     LLMQuotaExceededError,
+    compute_synergistic_skills,
 )
 from ff_jobs.render import write_cv_tex
-from ff_jobs.schemas import CVData, EvidenceGraph
+from ff_jobs.schemas import CVData, CVProject, EvidenceGraph
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
 from ff_jobs.verify import DEFAULT_BASELINE_PATH, verify_cv
 
@@ -77,6 +78,38 @@ def _write_json(path: Path, data: Any) -> None:
         json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _resolve_project_repo_url(proj: CVProject, evidence_graph: EvidenceGraph) -> str | None:
+    if not evidence_graph.repos_urls:
+        return None
+    urls_by_lower = {name.lower(): url for name, url in evidence_graph.repos_urls.items()}
+    ev = evidence_graph.get_by_id(proj.evidence_ref)
+    if ev is not None and ev.repo and ev.repo.lower() in urls_by_lower:
+        return urls_by_lower[ev.repo.lower()]
+    if proj.name.strip().lower() in urls_by_lower:
+        return urls_by_lower[proj.name.strip().lower()]
+    return None
+
+
+def _hydrate_project_urls(cv_data: CVData, evidence_graph: EvidenceGraph) -> CVData:
+    """Preenche deterministicamente URLs de repositórios GitHub conhecidas no grafo."""
+    if not cv_data.projects or not evidence_graph.repos_urls:
+        return cv_data
+    updated_projects: list[CVProject] = []
+    changed = False
+    for proj in cv_data.projects:
+        resolved_url = _resolve_project_repo_url(proj, evidence_graph)
+        if resolved_url and not proj.url.strip():
+            updated_projects.append(
+                proj.model_copy(update={"url": resolved_url, "link_label": "GitHub"})
+            )
+            changed = True
+        else:
+            updated_projects.append(proj)
+    if not changed:
+        return cv_data
+    return cv_data.model_copy(update={"projects": updated_projects})
 
 
 def _extract_job_spec_with_optional_context(
@@ -186,6 +219,7 @@ def process_new_job(
     gate_errors: list[str] = []
     previous_cv: CVData | None = None
     cycle_logs: list[dict[str, Any]] = []
+    required_skills = compute_synergistic_skills(job_payload, job_spec, evidence_graph)
 
     for cycle in range(1, max_cycles + 1):
         try:
@@ -205,6 +239,7 @@ def process_new_job(
             cycle_logs.append({"cycle": cycle, "stage": "synthesize_cv", "errors": gate_errors})
             continue
 
+        cv_data = _hydrate_project_urls(cv_data, evidence_graph)
         previous_cv = cv_data
         _write_json(job_dir / "cv_data.json", cv_data.model_dump(mode="json"))
 
@@ -224,6 +259,7 @@ def process_new_job(
             baseline_path=baseline_path,
             output_pdf_path=pdf_path,
             report_path=report_path,
+            required_skills=required_skills,
         )
 
         if report.passed:

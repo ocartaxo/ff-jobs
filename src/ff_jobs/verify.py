@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -17,7 +18,18 @@ from urllib.parse import urlparse
 import pymupdf
 
 from ff_jobs.render import render_cv_tex, section_titles_for_language
-from ff_jobs.schemas import MAX_PROJECT_SUMMARY_CHARS, CVData, EvidenceGraph
+from ff_jobs.schemas import (
+    MAX_EXPERIENCE_BULLETS,
+    MAX_PROJECT_SUMMARY_CHARS,
+    MAX_SUMMARY_CHARS,
+    MAX_SUMMARY_LINES,
+    MIN_EXPERIENCE_BULLETS,
+    MIN_SUMMARY_CHARS,
+    CVData,
+    EvidenceGraph,
+    is_english_proficiency_term,
+    normalize_term,
+)
 from ff_jobs.template_spec import (
     DEFAULT_TEMPLATE_RELPATH,
     extract_preamble_and_body,
@@ -445,10 +457,32 @@ def _run_gate_1_grounding(
     graph: EvidenceGraph,
     tex_source: str,
     pdf_text: str,
+    required_skills: Sequence[str] = (),
 ) -> GateResult:
     errors: list[str] = []
 
-    # 1. Comprimento estrito das descrições de projeto (<= 150 chars, linha única)
+    # 1. Comprimento do Professional Summary (400-600 chars, parágrafo único)
+    summary_text = cv_data.summary.strip()
+    if "\n" in summary_text or "\r" in summary_text:
+        errors.append("O Professional Summary deve ser um parágrafo único sem quebras de linha.")
+    if len(summary_text) < MIN_SUMMARY_CHARS or len(summary_text) > MAX_SUMMARY_CHARS:
+        errors.append(
+            f"O Professional Summary deve ter entre {MIN_SUMMARY_CHARS} e {MAX_SUMMARY_CHARS} "
+            f"caracteres (atual={len(summary_text)})."
+        )
+
+    # 2. Quantidade de bullets por experiência profissional (2 a 5 bullets)
+    for exp in cv_data.experiences:
+        bullet_count = len(exp.bullets)
+        if bullet_count < MIN_EXPERIENCE_BULLETS or bullet_count > MAX_EXPERIENCE_BULLETS:
+            errors.append(
+                f"Experiência {exp.company!r} ({exp.role!r}) deve ter entre "
+                f"{MIN_EXPERIENCE_BULLETS} e {MAX_EXPERIENCE_BULLETS} bullets "
+                f"(atual={bullet_count})."
+            )
+
+    # 3. Comprimento estrito das descrições de projeto (<= 150 chars, linha única) e URL GitHub
+    repo_urls_lower = {name.lower(): url for name, url in graph.repos_urls.items()}
     for proj in cv_data.projects:
         if "\n" in proj.summary or "\r" in proj.summary:
             errors.append(f"Projeto {proj.name!r} contém quebra de linha no resumo.")
@@ -457,14 +491,27 @@ def _run_gate_1_grounding(
                 f"Projeto {proj.name!r} excede {MAX_PROJECT_SUMMARY_CHARS} caracteres "
                 f"(len={len(proj.summary)})."
             )
+        ev_proj = graph.get_by_id(proj.evidence_ref)
+        expected_repo_url: str | None = None
+        if ev_proj is not None and ev_proj.repo and ev_proj.repo.lower() in repo_urls_lower:
+            expected_repo_url = repo_urls_lower[ev_proj.repo.lower()]
+        elif proj.name.strip().lower() in repo_urls_lower:
+            expected_repo_url = repo_urls_lower[proj.name.strip().lower()]
+        if expected_repo_url and proj.url.strip() != expected_repo_url:
+            errors.append(
+                f"Projeto {proj.name!r} deve incluir a URL do repositório "
+                f"{expected_repo_url!r} (atual={proj.url!r})."
+            )
 
-    # 2. Resolução de todos os evidence_ref e consistência das skills
+    # 4. Resolução de todos os evidence_ref e consistência das skills
     for ref in cv_data.all_evidence_refs():
         if not graph.has_id(ref):
             errors.append(f"evidence_ref inexistente no grafo: {ref!r}")
 
+    cv_skill_norms: set[str] = set()
     for category in cv_data.skills:
         for skill in category.items:
+            cv_skill_norms.add(normalize_term(skill.name))
             if not graph.has_term(skill.name):
                 errors.append(f"Skill {skill.name!r} ausente no grafo de evidências.")
             ev = graph.get_by_id(skill.evidence_ref)
@@ -473,7 +520,28 @@ def _run_gate_1_grounding(
                     f"Skill {skill.name!r} não corresponde ao termo da evidência {ev.id!r}."
                 )
 
-    # 3. Extração direta do corpo `.tex` e do texto do PDF para barrar termos fora do grafo
+    # Skills obrigatórias com sinergia direta na vaga devem constar na seção Skills
+    for req_skill in required_skills:
+        req_norm = normalize_term(req_skill)
+        if req_norm and graph.has_term(req_skill) and req_norm not in cv_skill_norms:
+            errors.append(
+                f"Skill verificada com sinergia à vaga ausente na seção Skills: {req_skill!r}"
+            )
+
+    # Quando o grafo declara nível de proficiência em inglês, exige exibição em Skills
+    english_ev = next(
+        (item for item in graph.items if is_english_proficiency_term(item.term)),
+        None,
+    )
+    if english_ev is not None:
+        english_norm = normalize_term(english_ev.term)
+        if english_norm not in cv_skill_norms:
+            errors.append(
+                "Nível de proficiência em inglês declarado no grafo "
+                f"({english_ev.term!r}) ausente na seção Skills."
+            )
+
+    # 5. Extração direta do corpo `.tex` e do texto do PDF para barrar termos fora do grafo
     _, tex_body = extract_preamble_and_body(tex_source)
     titles = section_titles_for_language(cv_data.language)
     tex_skill_tokens = _extract_skills_tokens_from_tex_body(tex_body, titles["skills"])
@@ -496,6 +564,7 @@ def _run_gate_1_grounding(
         passed=len(errors) == 0,
         errors=tuple(errors),
         details={
+            "summary_chars": len(summary_text),
             "checked_evidence_refs": len(cv_data.all_evidence_refs()),
             "projects_checked": len(cv_data.projects),
             "tex_skills_checked": len(tex_skill_tokens),
@@ -641,9 +710,52 @@ def _run_gate_3_compilation_and_typography(
     )
 
 
+def _count_summary_lines_in_pdf(page: pymupdf.Page, language: str) -> int | None:
+    """Conta as linhas visuais renderizadas do bloco Professional Summary no PDF."""
+    titles = section_titles_for_language(language)
+    summary_title = titles["summary"]
+    skills_title = titles["skills"]
+
+    raw_lines: list[tuple[float, float, str]] = []
+    text_dict = page.get_text("dict")
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            line_text = "".join(str(sp.get("text") or "") for sp in spans).strip()
+            if not line_text:
+                continue
+            bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+            raw_lines.append((float(bbox[1]), float(bbox[3]), line_text))
+
+    raw_lines.sort(key=lambda item: item[0])
+    summary_y1: float | None = None
+    skills_y0: float | None = None
+    for y0, y1, text in raw_lines:
+        if summary_y1 is None and text == summary_title:
+            summary_y1 = y1
+            continue
+        if summary_y1 is not None and text == skills_title:
+            skills_y0 = y0
+            break
+
+    if summary_y1 is None or skills_y0 is None:
+        return None
+
+    distinct_y: list[float] = []
+    for y0, y1, _text in raw_lines:
+        mid_y = (y0 + y1) / 2.0
+        if summary_y1 < mid_y < skills_y0:
+            if not distinct_y or abs(y0 - distinct_y[-1]) > 2.0:
+                distinct_y.append(y0)
+    return len(distinct_y)
+
+
 def _run_gate_4_geometry_and_links(
     pdf_path: Path,
     baseline: BaselineSpec,
+    cv_data: CVData,
 ) -> tuple[GateResult, str]:
     errors: list[str] = []
     with pymupdf.open(pdf_path) as doc:
@@ -720,6 +832,13 @@ def _run_gate_4_geometry_and_links(
             if isinstance(rect, pymupdf.Rect) and (rect.is_empty or rect.width <= 0):
                 errors.append(f"Retângulo geométrico inválido para hyperlink {uri!r}.")
 
+        summary_lines = _count_summary_lines_in_pdf(page, cv_data.language)
+        if summary_lines is not None and summary_lines > MAX_SUMMARY_LINES:
+            errors.append(
+                f"O Professional Summary renderizou {summary_lines} linhas no PDF "
+                f"(máximo permitido: {MAX_SUMMARY_LINES})."
+            )
+
     return (
         GateResult(
             gate=4,
@@ -730,6 +849,7 @@ def _run_gate_4_geometry_and_links(
                 "margins_pt": margins,
                 "content_bbox_pt": list(content_bbox),
                 "line_count": line_count,
+                "summary_lines": summary_lines,
                 "bbox_collisions": collisions,
                 "hyperlinks_checked": len(links),
             },
@@ -837,6 +957,7 @@ def verify_cv(
     baseline_path: Path | str = DEFAULT_BASELINE_PATH,
     output_pdf_path: Path | str | None = None,
     report_path: Path | str | None = None,
+    required_skills: Sequence[str] = (),
 ) -> VerificationReport:
     """Executa os 5 gates fail-closed, grava `verification_report.json` e promove o PDF."""
     resolved_tex = Path(tex_path).expanduser()
@@ -866,7 +987,7 @@ def verify_cv(
 
         if tmp_pdf is not None and tmp_pdf.is_file():
             pdf_sha256 = _sha256_bytes(tmp_pdf.read_bytes())
-            gate4, pdf_text = _run_gate_4_geometry_and_links(tmp_pdf, baseline)
+            gate4, pdf_text = _run_gate_4_geometry_and_links(tmp_pdf, baseline, cv_data)
             gate5 = _run_gate_5_visual_and_ats(tmp_pdf, cv_data, baseline)
         else:
             pdf_text = ""
@@ -889,6 +1010,7 @@ def verify_cv(
             graph=evidence_graph,
             tex_source=tex_source,
             pdf_text=pdf_text,
+            required_skills=required_skills,
         )
 
         gates = (gate1, gate2, gate3, gate4, gate5)

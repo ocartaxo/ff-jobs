@@ -138,8 +138,12 @@ def _make_valid_cv_from_graph(graph: EvidenceGraph) -> CVData:
             ],
         ),
         summary=(
-            "Engenheira de Software Sênior especializada em APIs financeiras em Python e "
-            "FastAPI com PostgreSQL, containers Docker na AWS e testes automatizados com pytest."
+            "Engenheira de Software Sênior especializada no desenvolvimento e operação de APIs "
+            "financeiras de alta disponibilidade em Python e FastAPI com modelagem relacional em "
+            "PostgreSQL, empacotamento em containers Docker na AWS e pipelines de testes "
+            "automatizados com pytest. Experiência consolidada em otimização de performance com "
+            "redução de 40% na latência p99, arquitetura de sistemas distribuídos confiáveis e "
+            "entregas contínuas orientadas a impacto de negócio."
         ),
         summary_highlights=["Python", "FastAPI", "PostgreSQL", "Docker", "AWS", "pytest"],
         skills=[
@@ -174,7 +178,16 @@ def _make_valid_cv_from_graph(graph: EvidenceGraph) -> CVData:
                             _ref("FastAPI"),
                             _ref("PostgreSQL"),
                         ],
-                    )
+                    ),
+                    CVBullet(
+                        text=(
+                            "Padronizou containers Docker na AWS e cobertura automatizada com "
+                            "pytest para acelerar entregas contínuas."
+                        ),
+                        evidence_ref=_ref("Docker"),
+                        highlights=["Docker", "AWS", "pytest"],
+                        supporting_evidence_refs=[_ref("AWS"), _ref("pytest")],
+                    ),
                 ],
             )
         ],

@@ -17,13 +17,22 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ff_jobs.email_client import scrub_pii
 from ff_jobs.schemas import (
+    MAX_EXPERIENCE_BULLETS,
+    MAX_PROJECT_SUMMARY_CHARS,
+    MAX_SUMMARY_CHARS,
+    MAX_SUMMARY_LINES,
+    MIN_EXPERIENCE_BULLETS,
+    MIN_SUMMARY_CHARS,
     CVData,
     EmailCategory,
     EmailClassification,
     EvidenceGraph,
+    EvidenceItem,
     JobSpec,
     RawEmailEnvelope,
     StrictSchema,
+    is_english_proficiency_term,
+    normalize_term,
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -413,7 +422,15 @@ def to_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
                         return _resolve_and_clean(copy.deepcopy(defs[def_name]))
             cleaned: dict[str, Any] = {}
             for key, val in node.items():
-                if key in ("title", "default", "$defs"):
+                if key in (
+                    "title",
+                    "default",
+                    "$defs",
+                    "minItems",
+                    "maxItems",
+                    "minLength",
+                    "maxLength",
+                ):
                     continue
                 cleaned[key] = _resolve_and_clean(val)
             return cleaned
@@ -545,6 +562,44 @@ def _build_job_spec_prompts(
     return system_prompt, user_prompt
 
 
+def compute_synergistic_skills(
+    job_payload: Mapping[str, Any],
+    job_spec: JobSpec,
+    evidence_graph: EvidenceGraph,
+) -> list[str]:
+    """Retorna skills verificadas no grafo que possuem match direto com a vaga."""
+    candidate_raw_terms: list[str] = [
+        *job_spec.must_haves,
+        *job_spec.nice_to_haves,
+    ]
+    for key in ("skills_principais", "skills_diferenciais", "skills"):
+        raw_val = job_payload.get(key)
+        if isinstance(raw_val, list):
+            for entry in raw_val:
+                if isinstance(entry, str) and entry.strip():
+                    candidate_raw_terms.append(entry.strip())
+
+    seen_norms: set[str] = set()
+    matched_terms: list[str] = []
+    for raw_term in candidate_raw_terms:
+        norm = normalize_term(raw_term)
+        if not norm or norm in seen_norms:
+            continue
+        matches = evidence_graph.find_by_term(raw_term, only_code_authored=True)
+        if matches:
+            seen_norms.add(norm)
+            matched_terms.append(matches[0].term)
+    return matched_terms
+
+
+def find_english_proficiency_evidence(evidence_graph: EvidenceGraph) -> EvidenceItem | None:
+    """Retorna a evidência declarada de nível de proficiência em inglês, se presente no grafo."""
+    for item in evidence_graph.items:
+        if is_english_proficiency_term(item.term):
+            return item
+    return None
+
+
 def _build_cv_synthesis_prompts(
     *,
     job_payload: Mapping[str, Any],
@@ -554,29 +609,62 @@ def _build_cv_synthesis_prompts(
     gate_errors: Sequence[str],
     previous_cv_data: CVData | None,
 ) -> tuple[str, str]:
+    synergistic_skills = compute_synergistic_skills(job_payload, job_spec, evidence_graph)
+    english_evidence = find_english_proficiency_evidence(evidence_graph)
+    english_example = (
+        "English (C1)" if job_spec.detected_language == "en" else "Inglês Avançado (C1)"
+    )
+
     system_prompt = (
         "Você é um motor de síntese estruturada de currículos ATS-friendly. "
         "Você NUNCA escreve comandos LaTeX (como \\textbf, \\item ou %). Produza apenas texto "
-        "puro dentro do JSON estrito CVData obedecendo:\n"
+        "puro dentro do JSON estrito CVData obedecendo TODAS as regras:\n"
         "1. Todo skill, bullet e projeto DEVE referenciar um 'evidence_ref' existente em "
         "evidence_graph_items.\n"
         "2. É estritamente PROIBIDO citar qualquer tecnologia ausente de evidence_graph_items; "
         "registre requisitos sem evidência em 'unsupported_requirements'.\n"
-        "3. Máximo de 3 experiências e 3 projetos, cabendo em 1 página A4.\n"
-        "4. Cada project.summary deve ter NO MÁXIMO 150 caracteres em uma única linha.\n"
-        "5. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
+        f"3. Professional Summary (`summary`): parágrafo único e denso com EXATAMENTE entre "
+        f"{MIN_SUMMARY_CHARS} e {MAX_SUMMARY_CHARS} caracteres (no máximo {MAX_SUMMARY_LINES} "
+        "linhas no A4), destacando senioridade, stack principal com sinergia à vaga, domínios "
+        "arquiteturais e impacto mensurável.\n"
+        "4. Skills (`skills`): inclua TODAS as skills presentes em `synergistic_verified_skills` "
+        "(com `highlight: true`) mais demais skills do `evidence_graph_items` com sinergia à vaga. "
+        "Quando `english_proficiency_evidence` estiver presente, inclua OBRIGATORIAMENTE o nível "
+        f"de proficiência em inglês na última categoria de `skills` (ex.: '{english_example}' "
+        "no idioma do currículo), referenciando `english_proficiency_evidence.id`.\n"
+        f"5. Professional Experience (`experiences`): máximo de 3 experiências; CADA experiência "
+        f"DEVE conter entre {MIN_EXPERIENCE_BULLETS} e {MAX_EXPERIENCE_BULLETS} bullets "
+        "(preferencialmente 3 bullets por experiência para equilíbrio em 1 página A4), "
+        "descrevendo atuação arquitetural, tecnologias verificadas e resultados mensuráveis "
+        "(combine métricas `metric:*` e evidências técnicas `code:*`).\n"
+        f"6. Projects (`projects`): máximo de 3 projetos; cada `project.summary` deve ter NO "
+        f"MÁXIMO {MAX_PROJECT_SUMMARY_CHARS} caracteres em uma única linha; para todo projeto "
+        "cujo repositório conste em `project_repositories`, preencha `url` com a URL exata de "
+        "`project_repositories` e `link_label` como 'GitHub'.\n"
+        "7. O currículo completo DEVE caber em exatamente 1 página A4 sem Overfull.\n"
+        "8. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
     )
     payload: dict[str, Any] = {
         "job": _compact_job_payload(job_payload),
         "job_spec": job_spec.model_dump(mode="json"),
+        "synergistic_verified_skills": synergistic_skills,
         "evidence_graph_items": _compact_evidence_items(evidence_graph),
         "candidate_context": dict(candidate_context or {}),
     }
+    if english_evidence is not None:
+        payload["english_proficiency_evidence"] = {
+            "id": english_evidence.id,
+            "term": english_evidence.term,
+        }
+    if evidence_graph.repos_urls:
+        payload["project_repositories"] = dict(evidence_graph.repos_urls)
     if gate_errors:
         payload["retry_instructions"] = (
             "A tentativa anterior falhou nos gates de verificação. Corrija TODOS os erros abaixo "
-            "(compacte textos longos em caso de Overfull/ >1 página, remova termos sem evidência "
-            "e respeite <= 150 caracteres em project.summary):"
+            "(respeite 400-600 chars e <= 5 linhas no summary, 2-5 bullets por experiência, "
+            "inclua todas as skills sinérgicas e nível de inglês em skills, preencha URLs GitHub "
+            "dos projetos, compacte textos em caso de Overfull/ >1 página, remova termos sem "
+            "evidência e respeite <= 150 caracteres em project.summary):"
         )
         payload["gate_errors"] = list(gate_errors)
     if previous_cv_data is not None:

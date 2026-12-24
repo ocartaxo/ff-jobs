@@ -8,7 +8,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from ff_jobs.evidence import build_evidence_graph, build_evidence_graph_with_status
+from ff_jobs.evidence import (
+    build_evidence_graph,
+    build_evidence_graph_with_status,
+    normalize_git_remote_url,
+)
 from ff_jobs.schemas import (
     CVBullet,
     CVContactItem,
@@ -555,3 +559,46 @@ import software.amazon.awssdk.services.s3.S3Client
     assert decision.must_have_coverage == pytest.approx(0.5)
     assert "matched: Kotlin, Spring Boot" in decision.reasons[0]
     assert "missing: Kafka, Kubernetes" in decision.reasons[0]
+
+
+def test_git_remote_url_normalization_and_repos_urls_in_evidence_graph(tmp_path: Path) -> None:
+    assert (
+        normalize_git_remote_url("git@github.com:ocartaxo/kofood.git")
+        == "https://github.com/ocartaxo/kofood"
+    )
+    assert (
+        normalize_git_remote_url("https://github.com/ocartaxo/komilles.git")
+        == "https://github.com/ocartaxo/komilles"
+    )
+    assert (
+        normalize_git_remote_url("ssh://git@github.com/ocartaxo/voidkv.git")
+        == "https://github.com/ocartaxo/voidkv"
+    )
+    assert normalize_git_remote_url("/local/path/repo") is None
+
+    repo = tmp_path / "kofood"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:ocartaxo/kofood.git"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (repo / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    _git(repo, "add", ".", author_name="Candidato", author_email="candidato@exemplo.com")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: init",
+        author_name="Candidato",
+        author_email="candidato@exemplo.com",
+    )
+
+    graph = build_evidence_graph(
+        git_author="candidato@exemplo.com",
+        repos=[repo],
+        output_path=tmp_path / "graph.json",
+    )
+    assert graph.repos_urls == {"kofood": "https://github.com/ocartaxo/kofood"}

@@ -20,6 +20,11 @@ from pydantic import (
 MAX_EXPERIENCES = 3
 MAX_PROJECTS = 3
 MAX_PROJECT_SUMMARY_CHARS = 150
+MIN_SUMMARY_CHARS = 400
+MAX_SUMMARY_CHARS = 600
+MAX_SUMMARY_LINES = 5
+MIN_EXPERIENCE_BULLETS = 2
+MAX_EXPERIENCE_BULLETS = 5
 
 # Sinônimos lexicais estritos da MESMA tecnologia/pacote (nunca infere frameworks distintos)
 _LEXICAL_SYNONYMS: dict[str, str] = {
@@ -87,7 +92,61 @@ _LEXICAL_SYNONYMS: dict[str, str] = {
     "microsservicos": "microservices",
     "microsserviços": "microservices",
     "microservices": "microservices",
+    "inglês intermediário (b1)": "english-b1",
+    "ingles intermediario (b1)": "english-b1",
+    "inglês (b1)": "english-b1",
+    "ingles (b1)": "english-b1",
+    "inglês b1": "english-b1",
+    "ingles b1": "english-b1",
+    "english (b1)": "english-b1",
+    "english b1": "english-b1",
+    "intermediate english (b1)": "english-b1",
+    "inglês intermediário-avançado (b2)": "english-b2",
+    "ingles intermediario-avancado (b2)": "english-b2",
+    "inglês (b2)": "english-b2",
+    "ingles (b2)": "english-b2",
+    "inglês b2": "english-b2",
+    "ingles b2": "english-b2",
+    "english (b2)": "english-b2",
+    "english b2": "english-b2",
+    "upper-intermediate english (b2)": "english-b2",
+    "inglês avançado (c1)": "english-c1",
+    "ingles avancado (c1)": "english-c1",
+    "inglês (c1)": "english-c1",
+    "ingles (c1)": "english-c1",
+    "inglês c1": "english-c1",
+    "ingles c1": "english-c1",
+    "inglês avançado": "english-c1",
+    "ingles avancado": "english-c1",
+    "english (c1)": "english-c1",
+    "english c1": "english-c1",
+    "advanced english (c1)": "english-c1",
+    "advanced english": "english-c1",
+    "english: advanced (c1)": "english-c1",
+    "inglês: avançado (c1)": "english-c1",
+    "inglês fluente (c2)": "english-c2",
+    "ingles fluente (c2)": "english-c2",
+    "inglês (c2)": "english-c2",
+    "ingles (c2)": "english-c2",
+    "inglês c2": "english-c2",
+    "ingles c2": "english-c2",
+    "inglês fluente": "english-c2",
+    "ingles fluente": "english-c2",
+    "english (c2)": "english-c2",
+    "english c2": "english-c2",
+    "fluent english (c2)": "english-c2",
+    "fluent english": "english-c2",
+    "proficient english (c2)": "english-c2",
 }
+
+_ENGLISH_PROFICIENCY_CANONICALS: frozenset[str] = frozenset(
+    {"english-b1", "english-b2", "english-c1", "english-c2"}
+)
+
+
+def is_english_proficiency_term(raw: str) -> bool:
+    """Indica se o termo representa nível de proficiência em inglês normalizado."""
+    return normalize_term(raw) in _ENGLISH_PROFICIENCY_CANONICALS
 
 
 def normalize_term(raw: str) -> str:
@@ -149,6 +208,7 @@ class EvidenceGraph(StrictSchema):
     """Grafo completo de evidências com hashes de cache e lookup indexado."""
 
     repos_head_sha: dict[str, str] = Field(default_factory=dict)
+    repos_urls: dict[str, str] = Field(default_factory=dict)
     metrics_sha256: str | None = None
     git_author: str | None = None
     items: list[EvidenceItem] = Field(default_factory=list)
@@ -361,7 +421,7 @@ class CVExperience(StrictSchema):
     company: NonBlankStr
     location: NonBlankStr
     period: NonBlankStr
-    bullets: list[CVBullet] = Field(min_length=1, max_length=6)
+    bullets: list[CVBullet] = Field(min_length=1, max_length=MAX_EXPERIENCE_BULLETS)
 
 
 class CVEducation(StrictSchema):
