@@ -46,6 +46,7 @@ _SECTION_TITLES: Final[dict[str, dict[str, str]]] = {
 }
 
 _ALLOWED_URL_SCHEMES: Final[frozenset[str]] = frozenset({"https", "http", "mailto"})
+PROJECT_LINK_COLOR_HEX: Final[str] = "3B82F6"
 
 _BODY_JINJA_TEMPLATE: Final[str] = r"""\begin{document}
 
@@ -88,7 +89,7 @@ _BODY_JINJA_TEMPLATE: Final[str] = r"""\begin{document}
 \cvsection{\VAR{titles.projects}}
 \begin{cvitemize}
 \BLOCK{for proj in projects}
-  \cvproject{\VAR{proj.name}}{\VAR{proj.summary}}{\VAR{proj.url}}{\VAR{proj.link_label}}
+  \item \textbf{\VAR{proj.name}:} \VAR{proj.summary}\VAR{proj.link_suffix}
 \BLOCK{endfor}
 \end{cvitemize}
 \BLOCK{endif}
@@ -236,15 +237,23 @@ def render_cv_tex(
         for edu in cv_data.education
     ]
 
-    rendered_projects = [
-        {
-            "name": escape_latex(proj.name),
-            "summary": render_highlighted_text(proj.summary, proj.highlights),
-            "url": sanitize_latex_url(proj.url) if proj.url.strip() else "",
-            "link_label": escape_latex(proj.link_label) if proj.url.strip() else "",
-        }
-        for proj in cv_data.projects
-    ]
+    rendered_projects = []
+    for proj in cv_data.projects:
+        safe_proj_url = sanitize_latex_url(proj.url) if proj.url.strip() else ""
+        safe_label = escape_latex(proj.link_label) if safe_proj_url else ""
+        link_suffix = (
+            rf" \cvlink{{{safe_proj_url}}}{{{{\color[HTML]{{{PROJECT_LINK_COLOR_HEX}}}"
+            rf"({safe_label})}}}}"
+            if safe_proj_url
+            else ""
+        )
+        rendered_projects.append(
+            {
+                "name": escape_latex(proj.name),
+                "summary": render_highlighted_text(proj.summary, proj.highlights),
+                "link_suffix": link_suffix,
+            }
+        )
 
     env = _create_latex_jinja_env()
     body_template = env.from_string(_BODY_JINJA_TEMPLATE)

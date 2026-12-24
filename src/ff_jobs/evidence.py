@@ -283,6 +283,42 @@ def _git_head_sha(repo_path: Path) -> str:
     return proc.stdout.strip()
 
 
+def normalize_git_remote_url(raw_url: str) -> str | None:
+    """Normaliza URLs SSH/HTTPS de remotes Git (ex.: GitHub) para link HTTPS navegável."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    ssh_scp_match = re.fullmatch(r"(?:[^@/\s]+@)?([^:/\s]+):(.+)", cleaned)
+    if ssh_scp_match and "://" not in cleaned:
+        host, path = ssh_scp_match.group(1), ssh_scp_match.group(2).lstrip("/")
+        cleaned = f"https://{host}/{path}"
+    elif cleaned.startswith("ssh://"):
+        without_scheme = cleaned.removeprefix("ssh://")
+        if "@" in without_scheme:
+            without_scheme = without_scheme.split("@", 1)[1]
+        cleaned = f"https://{without_scheme}"
+    if not cleaned.startswith(("https://", "http://")):
+        return None
+    # Remove credenciais embutidas (https://user:token@host/...) se houver
+    cleaned = re.sub(r"^(https?://)[^@/\s]+@", r"\1", cleaned)
+    cleaned = cleaned.rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def _git_origin_url(repo_path: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return normalize_git_remote_url(proc.stdout)
+
+
 def _extract_authored_files(repo_path: Path, git_author: str) -> dict[str, str]:
     """Executa `git log --author=<git_author> --numstat --no-merges` e mapeia `arquivo -> sha`."""
     author_args = _build_git_author_args(git_author)
@@ -1026,10 +1062,14 @@ def build_evidence_graph_with_status(
 
     resolved_repos = [_expand_user_path(r).resolve() for r in repos]
     repos_head_sha: dict[str, str] = {}
+    repos_urls: dict[str, str] = {}
     for repo_path in sorted(resolved_repos, key=lambda p: p.as_posix()):
         if not repo_path.is_dir():
             raise FileNotFoundError(f"Repositório configurado não encontrado: {repo_path}")
         repos_head_sha[repo_path.as_posix()] = _git_head_sha(repo_path)
+        remote_url = _git_origin_url(repo_path)
+        if remote_url:
+            repos_urls[repo_path.name] = remote_url
 
     metrics_file: Path | None = None
     metrics_sha256: str | None = None
@@ -1049,6 +1089,7 @@ def build_evidence_graph_with_status(
             )
             if (
                 cached.repos_head_sha == repos_head_sha
+                and cached.repos_urls == repos_urls
                 and cached.metrics_sha256 == metrics_sha256
                 and cached.git_author == clean_author
             ):
@@ -1077,6 +1118,7 @@ def build_evidence_graph_with_status(
     sorted_items = [merged_items[key] for key in sorted(merged_items)]
     graph = EvidenceGraph(
         repos_head_sha=repos_head_sha,
+        repos_urls=repos_urls,
         metrics_sha256=metrics_sha256,
         git_author=clean_author,
         items=sorted_items,
