@@ -190,7 +190,7 @@ stateDiagram-v2
 | `ff-jobs queue` | `--export <arquivo.md>`, `--db-path` | Lista vagas `READY_TO_APPLY` (`dismissed = 0`) por `match_score DESC`, alerta `apply_url` duplicadas e exporta checklist Markdown (`- [ ]`). | ✅ Completo |
 | `ff-jobs mark-applied` | `<slug>`, `--no-sync`, `--allow-from-new`, `--db-path` | Transiciona vaga para `APPLIED` no SQLite e envia `PUT /api/v1/eu/vagas/{slug}` (`etapa="aplicada"`, `vez="empresa"`, nota com `score` e `cv_sha256`). | ✅ Completo |
 | `ff-jobs dismiss` | `<slug>`, `--hide-remote`, `--reason`, `--db-path` | Marca `dismissed = 1` preservando `status` no SQLite; com `--hide-remote`, oculta a vaga na conta Rebase (`PUT /api/v1/eu/ocultas/{slug}`). | ✅ Completo |
-| `ff-jobs models` | `--llm-base-url` | Consulta `GET /api/tags` em instância **Ollama** local ou *cloud* privada e lista modelos, família, parâmetros, quantização e tamanho em GB. | ✅ Completo |
+| `ff-jobs models` | `--provider`, `--llm-base-url` | Lista modelos suportados (**Gemini**, **Claude** Opus/Sonnet e **OpenAI** GPT-6/5/4.1) ou consulta `GET /api/tags` no **Ollama** (`--provider ollama`). | ✅ Completo |
 
 ### Integrações HTTP Consumidas
 
@@ -202,8 +202,9 @@ stateDiagram-v2
 | **Rebase Jobs** | `PUT /api/v1/eu/vagas/{slug}` | Registra candidatura externa (`etapa="aplicada"`, `vez="empresa"`) com filtro em nível de transporte que bloqueia a chave proibida `versao_do_cv`. | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/ocultas/{slug}` | Oculta vaga descartada no catálogo remoto quando acionado `ff-jobs dismiss <slug> --hide-remote`. | ✅ Completo |
 | **Google Gemini** | `POST /models/{model}:generateContent` | Síntese estruturada via `responseJsonSchema` (`$defs` *inline*), descarte de partes `thought` e *fallback* automático entre `5` modelos Gemini/Gemma. | ✅ Completo |
+| **Anthropic Claude** | `POST /v1/messages` | Síntese estruturada via `output_config.format` (`json_schema`), suporte a **Opus** (`claude-opus-5-6`/`5-5`), **Sonnet** (`claude-sonnet-5-6`/`5-5`) e **Haiku**, filtro de blocos `thinking` e *fallback* em `404`/`429`/`529`/timeout. | ✅ Completo |
 | **Ollama** | `POST /api/chat` e `GET /api/tags` | Inferência soberana local ou *cloud* privada (`stream: false`, schema em `format`, limpeza de `<think>...</think>`, `Bearer` opcional e *timeout* `180s`). | ✅ Completo |
-| **OpenAI-Compat** | `POST /chat/completions` | Síntese estruturada com `response_format.json_schema` (`strict: true`, `additionalProperties: false` e `required` exaustivo; padrão `gpt-4o-mini`). | ✅ Completo |
+| **OpenAI-Compat** | `POST /chat/completions` | Síntese estruturada com `response_format.json_schema` (`strict: true`), catálogo **GPT-6** (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`), **GPT-5** (`gpt-5.4`, `gpt-5`), **GPT-4.1** e `gpt-4o-mini` com *fallback* automático. | ✅ Completo |
 
 ### Matriz dos 5 Gates Fail-Closed (`src/ff_jobs/verify.py`)
 
@@ -387,12 +388,13 @@ O `ff-jobs` resolve parâmetros seguindo três regras determinísticas de preced
 | Variável de Ambiente | Flag CLI Equivalente | Default | Descrição |
 | :--- | :--- | :--- | :--- |
 | `REBASE_API_TOKEN` | — | *(obrigatória)* | Token Bearer pessoal (`rbj_...`) gerado em `https://rebasedev.com.br/jobs/perfil/agentes`. |
-| `FF_JOBS_LLM_PROVIDER` | `--provider` (`build`) | Auto-detectado | Provedor de síntese estruturada: `"gemini"`, `"ollama"` ou `"openai"`. |
-| `FF_JOBS_LLM_MODEL` | `--model` (`build`) | `gemini-4-neon` / `gpt-4o-mini` | Nome do modelo (ou apelido Gemini: `neon`, `carbon`, `hydrogen`, `helium`, `gemma-4`). Obrigatório no Ollama. |
+| `FF_JOBS_LLM_PROVIDER` | `--provider` (`build`, `models`) | Auto-detectado | Provedor de síntese estruturada: `"gemini"`, `"claude"` (alias `"anthropic"`), `"openai"` ou `"ollama"`. |
+| `FF_JOBS_LLM_MODEL` | `--model` (`build`) | `gemini-4-neon` / `claude-opus-5-6` / `gpt-6.3-astra` | Nome do modelo ou apelido (`neon`, `carbon`, `hydrogen`, `opus`, `sonnet`, `haiku`, `astra`, `sol`, `terra`, `luna`). Obrigatório no Ollama. |
 | `FF_JOBS_LLM_BASE_URL` | `--llm-base-url` (`build`, `models`) | URL oficial do provedor | Sobrepõe o endpoint HTTP base (`https://api.openai.com/v1`, `v1beta` do Gemini ou host Ollama). |
 | `FF_JOBS_LLM_API_KEY` | — | `None` | Chave de API prioritária que sobrepõe `OPENAI_API_KEY`, `GEMINI_API_KEY` ou `OLLAMA_API_KEY`. |
 | `FF_JOBS_LLM_TIMEOUT` | `--llm-timeout` (`build`) | `180.0` (connect: `15.0`) | *Timeout* de leitura HTTP em segundos para chamadas de extração e síntese no provedor LLM. |
 | `FF_JOBS_LLM_THINKING_LEVEL` | — | `LOW` | Nível de raciocínio dos modelos Gemini 4 (`LOW`, `MEDIUM`, `HIGH`, `XHIGH` ou `OFF` para omitir `thinkingConfig`). |
+| `ANTHROPIC_API_KEY` | — | `None` | Chave da API Anthropic Claude (`CLAUDE_API_KEY` também é aceita; versão configurável por `ANTHROPIC_VERSION`). |
 | `GEMINI_API_KEY` | — | `None` | Chave da API Google Gemini (`GOOGLE_API_KEY` também é aceita como *fallback*). |
 | `OPENAI_API_KEY` | — | `None` | Chave Bearer para API da OpenAI ou endpoints compatíveis com `/chat/completions`. |
 | `OLLAMA_HOST` | `--llm-base-url` | `http://localhost:11434` | Endereço do servidor Ollama (reescreve automaticamente `0.0.0.0` para `127.0.0.1` e remove `/api` ou `/v1`). |

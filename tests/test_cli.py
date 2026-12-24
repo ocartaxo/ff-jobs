@@ -15,12 +15,15 @@ from typer.testing import CliRunner
 from ff_jobs.cli import create_app
 from ff_jobs.db import JobRepository, JobStatus
 from ff_jobs.llm import (
+    DEFAULT_CLAUDE_FALLBACK_MODELS,
     DEFAULT_GEMINI_FALLBACK_MODELS,
+    DEFAULT_OPENAI_FALLBACK_MODELS,
     LLMConfigurationError,
     LLMQuotaExceededError,
     StructuredHTTPLLMClient,
     create_llm_client_from_env,
     fetch_ollama_models,
+    list_supported_models,
     normalize_ollama_base_url,
 )
 from ff_jobs.rebase import RebaseClient
@@ -980,3 +983,123 @@ def test_gemini_read_timeout_retries_and_falls_back_to_next_model_in_chain() -> 
         "/v1beta/models/gemini-4-hydrogen:generateContent",
         "/v1beta/models/gemini-3.8-flash:generateContent",
     ]
+
+
+def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> None:
+    sample_spec_json = json.dumps(
+        {
+            "hard_blockers": [],
+            "must_haves": ["Python", "PostgreSQL"],
+            "nice_to_haves": ["Docker"],
+            "detected_language": "en",
+        }
+    )
+
+    assert "claude-opus-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
+    assert "claude-sonnet-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
+    assert "gpt-6.3-astra" in DEFAULT_OPENAI_FALLBACK_MODELS
+    assert "gpt-6.2-sol" in DEFAULT_OPENAI_FALLBACK_MODELS
+    assert "gpt-4.1" in DEFAULT_OPENAI_FALLBACK_MODELS
+
+    claude_models_called: list[str] = []
+
+    def claude_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        assert request.headers["x-api-key"] == "sk-ant-test"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["output_config"]["format"]["type"] == "json_schema"
+        assert body["output_config"]["format"]["schema"]["additionalProperties"] is False
+        claude_models_called.append(body["model"])
+        if body["model"] == "claude-opus-5-6":
+            return httpx.Response(529, json={"error": {"type": "overloaded_error"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_123",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "analisando..."},
+                    {"type": "text", "text": sample_spec_json},
+                ],
+            },
+        )
+
+    # 1. Auto-detecção por ANTHROPIC_API_KEY + fallback opus -> sonnet em 529
+    with create_llm_client_from_env(
+        environ={"ANTHROPIC_API_KEY": "sk-ant-test"},
+        transport=httpx.MockTransport(claude_handler),
+        sleep_fn=lambda _: None,
+    ) as claude_client:
+        assert claude_client.provider == "claude"
+        assert claude_client.model == "claude-opus-5-6"
+        spec = claude_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec.must_haves == ["Python", "PostgreSQL"]
+        assert claude_client.model == "claude-sonnet-5-6"
+        assert claude_models_called == ["claude-opus-5-6", "claude-sonnet-5-6"]
+
+    # 2. Aliases explícitos ('sonnet' e 'opus') + alias de provedor 'anthropic'
+    with create_llm_client_from_env(
+        environ={"CLAUDE_API_KEY": "sk-ant-test"},
+        provider_override="anthropic",
+        model_override="sonnet",
+        transport=httpx.MockTransport(claude_handler),
+    ) as sonnet_client:
+        assert sonnet_client.provider == "claude"
+        assert sonnet_client.model == "claude-sonnet-5-6"
+        spec_s = sonnet_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_s.detected_language == "en"
+
+    # 3. OpenAI: alias 'sol', fallback de modelo e retry sem temperature em HTTP 400
+    openai_calls: list[tuple[str, bool]] = []
+
+    def openai_fallback_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        openai_calls.append((body["model"], "temperature" in body))
+        if body["model"] == "gpt-6.3-astra":
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        if body["model"] == "gpt-6.2-sol" and "temperature" in body:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unsupported parameter: temperature"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": sample_spec_json}}]},
+        )
+
+    with create_llm_client_from_env(
+        environ={"OPENAI_API_KEY": "sk-openai-test"},
+        transport=httpx.MockTransport(openai_fallback_handler),
+        sleep_fn=lambda _: None,
+    ) as openai_client:
+        assert openai_client.model == "gpt-6.3-astra"
+        spec_o = openai_client.extract_job_spec(
+            job_payload={"title": "Senior Backend"},
+            evidence_graph=EvidenceGraph(),
+        )
+        assert spec_o.must_haves == ["Python", "PostgreSQL"]
+        assert openai_client.model == "gpt-6.2-sol"
+        assert openai_calls == [
+            ("gpt-6.3-astra", True),
+            ("gpt-6.2-sol", True),
+            ("gpt-6.2-sol", False),
+        ]
+
+    # 4. Catálogo + subcomando CLI `ff-jobs models` lista Claude (Opus/Sonnet) e OpenAI
+    all_ids = {m.model_id for m in list_supported_models()}
+    assert {"claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.3-astra", "gpt-6.2-sol"} <= all_ids
+
+    res_models = CliRunner().invoke(create_app(), ["models"])
+    assert res_models.exit_code == 0, res_models.output
+    assert "claude-opus-5-6" in res_models.output
+    assert "claude-sonnet-5-6" in res_models.output
+    assert "gpt-6.3-astra" in res_models.output
+    assert "gpt-6.2-sol" in res_models.output

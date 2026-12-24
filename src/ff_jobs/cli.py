@@ -36,7 +36,9 @@ from ff_jobs.llm import (
     LLMError,
     create_llm_client_from_env,
     fetch_ollama_models,
+    list_supported_models,
     normalize_ollama_base_url,
+    normalize_provider_name,
 )
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
@@ -316,7 +318,7 @@ def create_app(
             typer.Option(
                 "--provider",
                 help=(
-                    "Provedor LLM ('gemini', 'ollama' ou 'openai'; "
+                    "Provedor LLM ('gemini', 'claude', 'openai' ou 'ollama'; "
                     "sobrepõe FF_JOBS_LLM_PROVIDER)."
                 ),
             ),
@@ -326,7 +328,7 @@ def create_app(
             typer.Option(
                 "--model",
                 help=(
-                    "Modelo LLM (ex.: 'qwen3:14b', 'gemma4:12b', 'carbon'; "
+                    "Modelo LLM (ex.: 'opus', 'sonnet', 'gpt-6.3-astra', 'neon', 'qwen3:14b'; "
                     "sobrepõe FF_JOBS_LLM_MODEL)."
                 ),
             ),
@@ -598,57 +600,103 @@ def create_app(
 
     @cli_app.command("models")
     def cmd_models(
+        provider: Annotated[
+            str | None,
+            typer.Option(
+                "--provider",
+                help=(
+                    "Filtra modelos suportados ('all', 'gemini', 'claude', 'openai' ou 'ollama')."
+                ),
+            ),
+        ] = None,
         llm_base_url: Annotated[
             str | None,
             typer.Option(
                 "--llm-base-url",
                 help=(
                     "URL do servidor Ollama local ou cloud privada "
-                    "(padrão: OLLAMA_HOST ou http://localhost:11434)."
+                    "(implica --provider ollama; padrão: OLLAMA_HOST ou http://localhost:11434)."
                 ),
             ),
         ] = None,
     ) -> None:
-        """Lista modelos disponíveis em um servidor Ollama local ou em cloud particular."""
+        """Lista modelos suportados (Gemini, Claude, OpenAI) ou instalados no Ollama."""
         import os
 
-        raw_url = (
-            llm_base_url
-            or os.environ.get("FF_JOBS_LLM_BASE_URL")
-            or os.environ.get("OLLAMA_HOST")
-        )
-        resolved_url = normalize_ollama_base_url(raw_url)
-        api_key = os.environ.get("FF_JOBS_LLM_API_KEY") or os.environ.get("OLLAMA_API_KEY")
+        raw_prov = (provider or ("ollama" if llm_base_url else "all")).strip().lower()
 
-        try:
-            models = fetch_ollama_models(base_url=resolved_url, api_key=api_key)
-        except LLMError as exc:
-            err_console.print(f"[bold red]Erro ao consultar Ollama:[/bold red] {exc}")
-            raise typer.Exit(code=1) from exc
-
-        table = Table(title=f"Modelos Ollama em {resolved_url} ({len(models)})")
-        table.add_column("Modelo (--model)", style="cyan")
-        table.add_column("Família")
-        table.add_column("Parâmetros")
-        table.add_column("Quantização")
-        table.add_column("Tamanho (GB)", justify="right")
-
-        for item in models:
-            details = item.get("details") if isinstance(item.get("details"), dict) else {}
-            size_bytes = item.get("size")
-            size_gb = (
-                f"{float(size_bytes) / (1024**3):.2f}"
-                if isinstance(size_bytes, int | float)
-                else "-"
+        if raw_prov == "ollama":
+            raw_url = (
+                llm_base_url
+                or os.environ.get("FF_JOBS_LLM_BASE_URL")
+                or os.environ.get("OLLAMA_HOST")
             )
+            resolved_url = normalize_ollama_base_url(raw_url)
+            api_key = os.environ.get("FF_JOBS_LLM_API_KEY") or os.environ.get("OLLAMA_API_KEY")
+
+            try:
+                models = fetch_ollama_models(base_url=resolved_url, api_key=api_key)
+            except LLMError as exc:
+                err_console.print(f"[bold red]Erro ao consultar Ollama:[/bold red] {exc}")
+                raise typer.Exit(code=1) from exc
+
+            table = Table(title=f"Modelos Ollama em {resolved_url} ({len(models)})")
+            table.add_column("Modelo (--model)", style="cyan")
+            table.add_column("Família")
+            table.add_column("Parâmetros")
+            table.add_column("Quantização")
+            table.add_column("Tamanho (GB)", justify="right")
+
+            for item in models:
+                details = item.get("details") if isinstance(item.get("details"), dict) else {}
+                size_bytes = item.get("size")
+                size_gb = (
+                    f"{float(size_bytes) / (1024**3):.2f}"
+                    if isinstance(size_bytes, int | float)
+                    else "-"
+                )
+                table.add_row(
+                    str(item.get("name") or ""),
+                    str(details.get("family") or "-"),
+                    str(details.get("parameter_size") or "-"),
+                    str(details.get("quantization_level") or "-"),
+                    size_gb,
+                )
+            console.print(table)
+            return
+
+        selected_filter = None
+        if raw_prov != "all":
+            try:
+                normalized = normalize_provider_name(raw_prov)
+            except LLMError as exc:
+                err_console.print(f"[bold red]Erro em models:[/bold red] {exc}")
+                raise typer.Exit(code=1) from exc
+            if normalized == "ollama":
+                selected_filter = None
+            else:
+                selected_filter = normalized
+
+        catalog = list_supported_models(selected_filter)
+        title_scope = selected_filter or "Gemini, Claude e OpenAI"
+        table = Table(title=f"Modelos Suportados — {title_scope} ({len(catalog)})")
+        table.add_column("Provedor (--provider)", style="magenta")
+        table.add_column("Modelo (--model)", style="cyan")
+        table.add_column("Aliases")
+        table.add_column("Descrição")
+
+        for entry in catalog:
             table.add_row(
-                str(item.get("name") or ""),
-                str(details.get("family") or "-"),
-                str(details.get("parameter_size") or "-"),
-                str(details.get("quantization_level") or "-"),
-                size_gb,
+                entry.provider,
+                entry.model_id,
+                ", ".join(entry.aliases) if entry.aliases else "-",
+                entry.description,
             )
         console.print(table)
+        console.print(
+            "[dim]Dica: para listar modelos locais/cloud no Ollama, "
+            "execute 'ff-jobs models --provider ollama'.[/dim]"
+        )
 
     return cli_app
 
