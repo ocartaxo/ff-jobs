@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -383,3 +384,205 @@ class CVData(StrictSchema):
             refs.append(proj.evidence_ref)
             refs.extend(proj.supporting_evidence_refs)
         return tuple(refs)
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _clean_optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+class EmailCategory(StrEnum):
+    """Categorias canônicas de classificação de e-mails de recrutamento."""
+
+    APPLICATION_SENT = "APPLICATION_SENT"
+    ASSESSMENT = "ASSESSMENT"
+    INTERVIEW = "INTERVIEW"
+    OFFER = "OFFER"
+    REJECTION = "REJECTION"
+    OTHER_UPDATE = "OTHER_UPDATE"
+    NOT_RECRUITMENT = "NOT_RECRUITMENT"
+
+
+class ApplicationStage(StrEnum):
+    """Etapas ortogonais da candidatura projetadas em `jobs.stage`."""
+
+    APPLIED_CONFIRMED = "APPLIED_CONFIRMED"
+    ASSESSMENT = "ASSESSMENT"
+    INTERVIEW = "INTERVIEW"
+    OFFER = "OFFER"
+    REJECTED = "REJECTED"
+    WITHDRAWN = "WITHDRAWN"
+
+
+class CalendarInvite(StrictSchema):
+    """Metadados estruturados extraídos de anexos/partes `text/calendar` (`.ics`)."""
+
+    method: str | None = None
+    summary: str | None = None
+    dtstart: str | None = None
+    dtend: str | None = None
+    organizer: str | None = None
+    status: str | None = None
+    uid: str | None = None
+
+    @field_validator("method", "status")
+    @classmethod
+    def _normalize_upper_token(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        return cleaned.upper() if cleaned is not None else None
+
+    @field_validator("summary", "dtstart", "dtend", "organizer", "uid")
+    @classmethod
+    def _normalize_optional_text(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+
+class RawEmailEnvelope(StrictSchema):
+    """Envelope RFC 5322 sanitizado e imutável persistido no Event Store (`email_messages`)."""
+
+    message_id: NonBlankStr
+    uid: int | None = Field(default=None, ge=0)
+    folder: NonBlankStr = "INBOX"
+    in_reply_to: str | None = None
+    references: list[NonBlankStr] = Field(default_factory=list)
+    thread_root_id: NonBlankStr
+    sender: NonBlankStr
+    sender_name: str | None = None
+    recipient: str | None = None
+    subject: str = ""
+    received_at: NonBlankStr
+    dkim_domain: str | None = None
+    return_path: str | None = None
+    auto_submitted: str | None = None
+    list_unsubscribe: str | None = None
+    is_bulk_list: StrictBool = False
+    calendar_invites: list[CalendarInvite] = Field(default_factory=list)
+    body_sanitized: str = ""
+    raw_sha256: NonBlankStr
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_thread_root_id(cls, data: object) -> object:
+        if isinstance(data, dict):
+            raw_root = data.get("thread_root_id")
+            if raw_root is None or (isinstance(raw_root, str) and not raw_root.strip()):
+                message_id = data.get("message_id")
+                if isinstance(message_id, str) and message_id.strip():
+                    updated = dict(data)
+                    updated["thread_root_id"] = message_id.strip()
+                    return updated
+        return data
+
+    @field_validator(
+        "in_reply_to",
+        "sender_name",
+        "recipient",
+        "return_path",
+        "auto_submitted",
+        "list_unsubscribe",
+    )
+    @classmethod
+    def _normalize_optional_headers(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+    @field_validator("dkim_domain")
+    @classmethod
+    def _normalize_dkim_domain(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        return cleaned.lower() if cleaned is not None else None
+
+    @field_validator("raw_sha256")
+    @classmethod
+    def _validate_raw_sha256(cls, value: str) -> str:
+        if not _SHA256_HEX_RE.match(value):
+            raise ValueError(
+                "O campo 'raw_sha256' deve ser um hash SHA-256 hexadecimal (64 chars)."
+            )
+        return value.lower()
+
+
+class EmailClassification(StrictSchema):
+    """Classificação versionada e auditável produzida por heurística determinística ou LLM."""
+
+    category: EmailCategory
+    classifier_source: Literal["deterministic", "llm"]
+    classifier_version: NonBlankStr
+    evidence_quote: str = ""
+    confidence: float = Field(ge=0.0, le=1.0)
+    company: str | None = None
+    role: str | None = None
+    event_date: str | None = None
+    next_step: str | None = None
+    needs_review: StrictBool = False
+    prompt_sha256: str | None = None
+    application_key: str | None = None
+    job_slug: str | None = None
+
+    @field_validator("evidence_quote")
+    @classmethod
+    def _strip_evidence_quote(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator(
+        "company",
+        "role",
+        "event_date",
+        "next_step",
+        "application_key",
+        "job_slug",
+    )
+    @classmethod
+    def _clean_optional_fields(cls, value: str | None) -> str | None:
+        return _clean_optional_str(value)
+
+    @field_validator("prompt_sha256")
+    @classmethod
+    def _validate_prompt_sha256(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional_str(value)
+        if cleaned is None:
+            return None
+        if not _SHA256_HEX_RE.match(cleaned):
+            raise ValueError(
+                "O campo 'prompt_sha256' deve ser um hash SHA-256 hexadecimal (64 chars)."
+            )
+        return cleaned.lower()
+
+
+class CompanyFunnelMetrics(StrictSchema):
+    """Métricas agregadas do funil de candidaturas para uma empresa específica."""
+
+    company: NonBlankStr
+    applications: int = Field(default=0, ge=0)
+    responses: int = Field(default=0, ge=0)
+    assessments: int = Field(default=0, ge=0)
+    interviews: int = Field(default=0, ge=0)
+    offers: int = Field(default=0, ge=0)
+    rejections: int = Field(default=0, ge=0)
+    ghosted: int = Field(default=0, ge=0)
+
+
+class FunnelMetrics(StrictSchema):
+    """Métricas consolidadas do funil de candidaturas deduplicadas por `application_key`."""
+
+    total_applications: int = Field(default=0, ge=0)
+    total_responses: int = Field(default=0, ge=0)
+    total_assessments: int = Field(default=0, ge=0)
+    total_interviews: int = Field(default=0, ge=0)
+    total_offers: int = Field(default=0, ge=0)
+    rejection_count: int = Field(default=0, ge=0)
+    withdrawn_count: int = Field(default=0, ge=0)
+    ghosted_count: int = Field(default=0, ge=0)
+    needs_review_count: int = Field(default=0, ge=0)
+    response_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    interview_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    offer_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    rejection_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    median_days_to_response: float | None = Field(default=None, ge=0.0)
+    median_days_to_rejection: float | None = Field(default=None, ge=0.0)
+    by_company: list[CompanyFunnelMetrics] = Field(default_factory=list)
+    computed_at: str | None = None

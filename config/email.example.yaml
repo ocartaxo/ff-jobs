@@ -1,0 +1,61 @@
+# Exemplo de configuração do rastreador de candidaturas por e-mail (copie para config/email.yaml)
+#
+# IMPORTANTE: NUNCA salve credenciais (usuário/senha/app-password) neste arquivo.
+# Credenciais IMAP devem ser fornecidas exclusivamente via variáveis de ambiente:
+#   FF_JOBS_EMAIL_USER
+#   FF_JOBS_EMAIL_PASSWORD
+#
+# Precedência de configuração: defaults < config/email.yaml < FF_JOBS_EMAIL_* < CLI
+
+# Servidor IMAP (conexão sempre via IMAP4_SSL em modo estritamente read-only)
+imap_host: "imap.gmail.com"
+imap_port: 993
+
+# Pastas IMAP monitoradas em modo somente leitura (`SELECT <folder> readonly=True`)
+folders:
+  - "INBOX"
+
+# Janela padrão em dias quando não há cursor incremental salvo (ou em troca de UIDVALIDITY)
+default_since_days: 30
+
+# Confiança mínima exigida para projetar automaticamente classificações de LLM (0.0 a 1.0)
+min_confidence: 0.75
+
+# Domínios confiáveis de ATS utilizados para classificação determinística (Tier 1)
+ats_domains:
+  - "greenhouse.io"
+  - "greenhouse-mail.io"
+  - "lever.co"
+  - "ashbyhq.com"
+  - "workablemail.com"
+  - "gupy.io"
+  - "bamboohr.com"
+  - "smartrecruiters.com"
+  - "icims.com"
+  - "myworkday.com"
+  - "jobvite.com"
+  - "jazzhr.com"
+  - "recruitee.com"
+  - "breezy.hr"
+  - "rippling.com"
+  - "pinpointhq.com"
+  - "dover.com"
+  - "teamtailor.com"
+  - "comeet-notifications.com"
+  - "inhire.com.br"
+  - "solides.com.br"
+  - "kenoby.com"
+
+# Padrões de remetentes de ruído em massa (digests/alertas/newsletters) bloqueados antes do LLM
+ignore_sender_patterns:
+  - "jobalerts-noreply@linkedin.com"
+  - "jobs-listings@linkedin.com"
+  - "messages-noreply@linkedin.com"
+  - "newsletters-noreply@linkedin.com"
+  - "alert@indeed.com"
+  - "noreply@glassdoor.com"
+  - "no-reply@substack.com"
+  - "digest@"
+  - "newsletter@"
+  - "marketing@"
+  - "promotions@"
