@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -12,9 +13,18 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from ff_jobs.schemas import CVData, EvidenceGraph, JobSpec
+from ff_jobs.email_client import scrub_pii
+from ff_jobs.schemas import (
+    CVData,
+    EmailCategory,
+    EmailClassification,
+    EvidenceGraph,
+    JobSpec,
+    RawEmailEnvelope,
+    StrictSchema,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -292,9 +302,24 @@ class LLMOutputValidationError(LLMError):
     """Saída do LLM violou o schema JSON estrito do Pydantic."""
 
 
+EMAIL_CLASSIFIER_PROMPT_VERSION: Final[str] = "llm-v1"
+
+
+class LLMEmailClassificationOutput(StrictSchema):
+    """Saída JSON estrita esperada do LLM ao classificar um e-mail de recrutamento."""
+
+    category: EmailCategory
+    evidence_quote: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    company: str | None = None
+    role: str | None = None
+    event_date: str | None = None
+    next_step: str | None = None
+
+
 @runtime_checkable
 class LLMClient(Protocol):
-    """Protocolo limpo para extração de `JobSpec` e síntese estrita de `CVData`."""
+    """Protocolo limpo para extração de `JobSpec`, síntese de `CVData` e triagem de e-mail."""
 
     def extract_job_spec(
         self,
@@ -315,6 +340,15 @@ class LLMClient(Protocol):
         previous_cv_data: CVData | None = None,
     ) -> CVData:
         """Gera ou corrige `CVData` em JSON estrito sem jamais tocar em arquivos `.tex`."""
+
+    def classify_recruitment_email(
+        self,
+        *,
+        envelope: RawEmailEnvelope,
+        thread_context: Sequence[Mapping[str, Any]] = (),
+        known_companies: Sequence[str] = (),
+    ) -> EmailClassification:
+        """Classifica e-mail de recrutamento em JSON estrito com `temperature=0.0`."""
 
 
 def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
@@ -470,6 +504,73 @@ def _build_cv_synthesis_prompts(
         payload["previous_cv_data"] = previous_cv_data.model_dump(mode="json")
 
     return system_prompt, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _build_email_classification_prompts(
+    *,
+    envelope: RawEmailEnvelope,
+    thread_context: Sequence[Mapping[str, Any]],
+    known_companies: Sequence[str],
+) -> tuple[str, str, str]:
+    """Monta prompts PII-safe e retorna `(system_prompt, user_prompt, prompt_sha256)`."""
+    system_prompt = (
+        "Você é um classificador determinístico de e-mails de recrutamento (PT-BR e EN). "
+        "Classifique o e-mail exclusivamente em uma das categorias de EmailCategory:\n"
+        "- APPLICATION_SENT: confirmação de recebimento de candidatura.\n"
+        "- ASSESSMENT: convite ou envio de teste técnico, desafio ou avaliação.\n"
+        "- INTERVIEW: convite, agendamento ou confirmação de entrevista/conversa técnica ou RH.\n"
+        "- OFFER: proposta formal ou oferta de emprego.\n"
+        "- REJECTION: recusa, negativa ou encerramento sem avanço do candidato.\n"
+        "- OTHER_UPDATE: atualização operacional relevante (ex.: cancelamento/reagendamento, "
+        "dúvida de recrutador, pedido de documentos) sem mudar a etapa para oferta/rejeição.\n"
+        "- NOT_RECRUITMENT: alertas genéricos de vagas, newsletters, OTPs, faturas, spam ou "
+        "e-mails sem relação com uma candidatura real do usuário.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n"
+        "1. Para qualquer categoria diferente de NOT_RECRUITMENT, `evidence_quote` DEVE ser "
+        "uma citação literal e exata copiada do campo `subject`, `body_sanitized` ou "
+        "`calendar_invites` que comprova a classificação. Nunca invente ou parafraseie.\n"
+        "2. Seja conservador em `confidence` (0.0 a 1.0). Em caso de dúvida, reduza a confiança.\n"
+        "3. Retorne `company`, `role`, `event_date` (ISO-8601 se presente) e `next_step` como "
+        "null quando não houver evidência clara."
+    )
+    prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+
+    sanitized_thread: list[dict[str, Any]] = []
+    for item in thread_context:
+        entry: dict[str, Any] = {}
+        for key in ("received_at", "sender", "subject", "category", "company", "role", "snippet"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                entry[key] = scrub_pii(val.strip())[:400]
+        if entry:
+            sanitized_thread.append(entry)
+
+    sanitized_invites = [
+        {
+            "method": inv.method,
+            "summary": scrub_pii(inv.summary) if inv.summary else None,
+            "dtstart": inv.dtstart,
+            "organizer": inv.organizer,
+            "status": inv.status,
+        }
+        for inv in envelope.calendar_invites
+    ]
+
+    payload: dict[str, Any] = {
+        "email": {
+            "sender": envelope.sender,
+            "sender_name": scrub_pii(envelope.sender_name) if envelope.sender_name else None,
+            "dkim_domain": envelope.dkim_domain,
+            "received_at": envelope.received_at,
+            "subject": scrub_pii(envelope.subject),
+            "calendar_invites": sanitized_invites,
+            "body_sanitized": scrub_pii(envelope.body_sanitized)[:8000],
+        },
+        "thread_context": sanitized_thread[-5:],
+        "known_companies": sorted({c.strip() for c in known_companies if c and c.strip()})[:100],
+    }
+    user_prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return system_prompt, user_prompt, prompt_sha256
 
 
 def _is_unrecoverable_model_quota_429(response: httpx.Response) -> bool:
@@ -708,8 +809,12 @@ class StructuredHTTPLLMClient:
         model_cls: type[TModel],
         system_prompt: str,
         user_prompt: str,
+        temperature_override: float | None = None,
     ) -> TModel:
         strict_schema = to_strict_json_schema(model_cls)
+        effective_temperature = (
+            self.temperature if temperature_override is None else float(temperature_override)
+        )
 
         if self.provider == "openai":
             candidate_models: tuple[str, ...] = (
@@ -728,7 +833,7 @@ class StructuredHTTPLLMClient:
                 tried_models.append(candidate_model)
                 request_body: dict[str, Any] = {
                     "model": candidate_model,
-                    "temperature": self.temperature,
+                    "temperature": effective_temperature,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -822,6 +927,8 @@ class StructuredHTTPLLMClient:
                         }
                     },
                 }
+                if temperature_override is not None:
+                    request_body["temperature"] = effective_temperature
                 try:
                     resp = self._post_with_retry_429("/v1/messages", request_body)
                 except LLMConfigurationError as exc:
@@ -887,7 +994,7 @@ class StructuredHTTPLLMClient:
                 "stream": False,
                 "format": ollama_schema,
                 "options": {
-                    "temperature": self.temperature,
+                    "temperature": effective_temperature,
                 },
             }
             response = self._post_with_retry_429("/api/chat", request_body)
@@ -933,6 +1040,8 @@ class StructuredHTTPLLMClient:
                 "responseMimeType": "application/json",
                 "responseJsonSchema": gemini_schema,
             }
+            if temperature_override is not None:
+                base_gen_config["temperature"] = effective_temperature
             candidate_models: tuple[str, ...] = (
                 (self.model,)
                 if self._explicit_model
@@ -1069,6 +1178,39 @@ class StructuredHTTPLLMClient:
             model_cls=CVData,
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
+        )
+
+    def classify_recruitment_email(
+        self,
+        *,
+        envelope: RawEmailEnvelope,
+        thread_context: Sequence[Mapping[str, Any]] = (),
+        known_companies: Sequence[str] = (),
+    ) -> EmailClassification:
+        """Classifica e-mail sanitizado via JSON Schema estrito com `temperature=0.0`."""
+        sys_prompt, usr_prompt, prompt_sha256 = _build_email_classification_prompts(
+            envelope=envelope,
+            thread_context=thread_context,
+            known_companies=known_companies,
+        )
+        raw_out = self._call_structured(
+            schema_name="email_classification",
+            model_cls=LLMEmailClassificationOutput,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            temperature_override=0.0,
+        )
+        return EmailClassification(
+            category=raw_out.category,
+            classifier_source="llm",
+            classifier_version=f"{EMAIL_CLASSIFIER_PROMPT_VERSION}:{self.provider}/{self.model}",
+            evidence_quote=raw_out.evidence_quote,
+            confidence=raw_out.confidence,
+            company=raw_out.company,
+            role=raw_out.role,
+            event_date=raw_out.event_date,
+            next_step=raw_out.next_step,
+            prompt_sha256=prompt_sha256,
         )
 
 
