@@ -1,0 +1,28 @@
+Message-ID: <golden-08@acme.example>
+From: Maria Recruiter <maria@acme.example>
+To: candidate@example.invalid
+Subject: Canceled: Technical Interview - Senior Backend Engineer
+Date: Tue, 08 Dec 2026 09:00:00 +0000
+In-Reply-To: <golden-05@acme.example>
+References: <golden-01@greenhouse.io> <golden-05@acme.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============1816260570450051407=="
+
+--===============1816260570450051407==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Sorry, our interviewer had an emergency. We will propose a new slot shortly.
+
+--===============1816260570450051407==
+Content-Type: text/calendar
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invite.ics"
+MIME-Version: 1.0
+
+QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOkNBTkNFTA0KQkVHSU46VkVWRU5U
+DQpVSUQ6Z29sZGVuLWV2dC0wNUBhY21lLmV4YW1wbGUNClNVTU1BUlk6VGVjaG5pY2FsIEludGVy
+dmlldyAtIFNlbmlvciBCYWNrZW5kIEVuZ2luZWVyDQpEVFNUQVJUOjIwMjYxMjEwVDE1MDAwMFoN
+ClNUQVRVUzpDQU5DRUxMRUQNCkVORDpWRVZFTlQNCkVORDpWQ0FMRU5EQVINCg==
+
+--===============1816260570450051407==--

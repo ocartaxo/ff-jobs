@@ -21,6 +21,7 @@ from ff_jobs.email_client import (
     parse_raw_email,
     scrub_pii,
 )
+from ff_jobs.rebase import CATEGORY_TO_REBASE_STAGE, RebaseClient
 from ff_jobs.schemas import (
     ApplicationStage,
     EmailCategory,
@@ -268,6 +269,17 @@ class ApplicationResolution:
 
 
 @dataclass(frozen=True, slots=True)
+class RebaseSyncReport:
+    """Resumo da sincronização opcional de etapas reconciliadas com o Rebase Jobs."""
+
+    synced_jobs: int
+    synced_classifications: int
+    skipped_unmatched: int
+    skipped_needs_review: int
+    updated_slugs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class SyncInboxReport:
     """Resumo auditável de uma execução de `sync_inbox`."""
 
@@ -281,6 +293,7 @@ class SyncInboxReport:
     stages_projected: int
     dry_run: bool
     preview_events: tuple[dict[str, Any], ...] = ()
+    rebase_synced_jobs: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1097,6 +1110,79 @@ def replay_projections(
     )
 
 
+def sync_events_to_rebase(
+    repo: JobRepository,
+    rebase_client: RebaseClient,
+    *,
+    dry_run: bool = False,
+) -> RebaseSyncReport:
+    """Sincroniza eventos reconciliados (`needs_review == 0`) com `PUT /api/v1/eu/vagas/{slug}`.
+
+    Deve ser acionado **exclusivamente** quando `--sync-rebase` for informado.
+    Mapeamento: `ASSESSMENT`/`INTERVIEW` -> `processo`, `OFFER` -> `oferta`,
+    `REJECTION` -> `encerrada`.
+    """
+    latest = repo.list_email_classifications(latest_only=True)
+    skipped_unmatched = 0
+    skipped_needs_review = 0
+
+    grouped: dict[str, list[EmailClassificationRecord]] = {}
+    for cls in latest:
+        if cls.synced_remote:
+            continue
+        if cls.category not in CATEGORY_TO_REBASE_STAGE:
+            continue
+        if cls.needs_review:
+            skipped_needs_review += 1
+            continue
+        if not cls.job_slug:
+            skipped_unmatched += 1
+            continue
+        grouped.setdefault(cls.job_slug, []).append(cls)
+
+    synced_jobs = 0
+    synced_classifications = 0
+    updated_slugs: list[str] = []
+
+    for slug in sorted(grouped):
+        records = grouped[slug]
+        # Seleciona o evento de maior precedência de etapa para evitar regressão no Rebase
+        winning = max(
+            records,
+            key=lambda rec: (
+                STAGE_PRECEDENCE[CATEGORY_TO_STAGE[rec.category]],
+                rec.id,
+            ),
+        )
+        remote_etapa = CATEGORY_TO_REBASE_STAGE[winning.category]
+        nota = f"[ff-jobs email] {winning.category.value}: {winning.evidence_quote[:180]}".strip()
+
+        if not dry_run:
+            rebase_client.update_job_stage(
+                slug=slug,
+                etapa=remote_etapa,
+                nota=nota,
+                proximo_passo=winning.next_step,
+                prazo=winning.event_date[:10] if winning.event_date else None,
+            )
+            for rec in records:
+                repo.mark_classification_synced_remote(rec.id)
+                synced_classifications += 1
+        else:
+            synced_classifications += len(records)
+
+        synced_jobs += 1
+        updated_slugs.append(slug)
+
+    return RebaseSyncReport(
+        synced_jobs=synced_jobs,
+        synced_classifications=synced_classifications,
+        skipped_unmatched=skipped_unmatched,
+        skipped_needs_review=skipped_needs_review,
+        updated_slugs=tuple(updated_slugs),
+    )
+
+
 def sync_inbox(
     repo: JobRepository,
     provider: EmailProvider,
@@ -1106,6 +1192,8 @@ def sync_inbox(
     since_days: int | None = None,
     limit: int | None = None,
     dry_run: bool = False,
+    sync_rebase: bool = False,
+    rebase_client: RebaseClient | None = None,
     external_jobs: Sequence[Mapping[str, Any]] = (),
     clock: Callable[[], datetime] = _utc_now,
 ) -> SyncInboxReport:
@@ -1232,9 +1320,13 @@ def sync_inbox(
             repo.upsert_email_sync_state(folder, batch.uidvalidity, batch.highest_uid)
 
     stages_projected = 0
+    rebase_synced_jobs = 0
     if not dry_run:
         replay_report = replay_projections(repo, config=config, external_jobs=external_jobs)
         stages_projected = replay_report.jobs_projected
+        if sync_rebase and rebase_client is not None:
+            rebase_report = sync_events_to_rebase(repo, rebase_client, dry_run=False)
+            rebase_synced_jobs = rebase_report.synced_jobs
 
     return SyncInboxReport(
         folders_scanned=tuple(config.folders),
@@ -1247,6 +1339,7 @@ def sync_inbox(
         stages_projected=stages_projected,
         dry_run=dry_run,
         preview_events=tuple(preview_events),
+        rebase_synced_jobs=rebase_synced_jobs,
     )
 
 

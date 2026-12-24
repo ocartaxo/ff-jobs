@@ -132,7 +132,8 @@ _PHONE_LABELED_RE = re.compile(
 # Códigos OTP/verificação rotulados (mantém rótulo para detecção de ruído, mascara dígitos)
 _OTP_LABELED_RE = re.compile(
     r"(\b(?:verification\s+code|security\s+code|passcode|otp|"
-    r"c[óo]digo\s+de\s+(?:verifica[çc][ãa]o|seguran[çc]a|acesso))\b\s*[:#-]?\s*)"
+    r"c[óo]digo\s+de\s+(?:verifica[çc][ãa]o|seguran[çc]a|acesso))\b"
+    r"(?:\s+(?:is|[ée]))?\s*[:#-]?\s*)"
     r"(\d{4,8})\b",
     re.IGNORECASE,
 )
@@ -896,7 +897,7 @@ def parse_raw_email(
     raw_from = str(msg.get("From") or "").strip()
     display_name, sender_addr = parseaddr(raw_from)
     sender = (sender_addr.strip().lower() or raw_from or "unknown@invalid")
-    sender_name = display_name.strip() or None
+    sender_name = scrub_pii(display_name.strip()) or None
 
     raw_to = str(msg.get("To") or "").strip()
     _, to_addr = parseaddr(raw_to)
@@ -908,7 +909,8 @@ def parse_raw_email(
     dkim_domain = extract_dkim_domain(msg)
     return_path = str(msg.get("Return-Path") or "").strip() or None
     auto_submitted = str(msg.get("Auto-Submitted") or "").strip().lower() or None
-    list_unsubscribe = str(msg.get("List-Unsubscribe") or "").strip() or None
+    raw_list_unsubscribe = str(msg.get("List-Unsubscribe") or "").strip()
+    list_unsubscribe = scrub_pii(raw_list_unsubscribe) or None
     precedence = str(msg.get("Precedence") or "").strip().lower()
     list_id = str(msg.get("List-Id") or "").strip()
 

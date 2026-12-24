@@ -1,0 +1,31 @@
+Message-ID: <golden-05@acme.example>
+From: Maria Recruiter <maria@acme.example>
+To: candidate@example.invalid
+Subject: Invitation: Technical Interview - Senior Backend Engineer @ Acme
+Date: Sat, 05 Dec 2026 14:00:00 +0000
+In-Reply-To: <golden-03@hackerrank.com>
+References: <golden-01@greenhouse.io> <golden-03@hackerrank.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============4389728526390094687=="
+
+--===============4389728526390094687==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Looking forward to our technical interview! Call +55 (11) 98765-4321 if neede=
+d.
+
+--===============4389728526390094687==
+Content-Type: text/calendar
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invite.ics"
+MIME-Version: 1.0
+
+QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUVVFU1QNCkJFR0lOOlZFVkVO
+VA0KVUlEOmdvbGRlbi1ldnQtMDVAYWNtZS5leGFtcGxlDQpTVU1NQVJZOlRlY2huaWNhbCBJbnRl
+cnZpZXcgLSBTZW5pb3IgQmFja2VuZCBFbmdpbmVlcg0KRFRTVEFSVDoyMDI2MTIxMFQxNTAwMDBa
+DQpEVEVORDoyMDI2MTIxMFQxNjAwMDBaDQpPUkdBTklaRVI7Q049TWFyaWEgUmVjcnVpdGVyOm1h
+aWx0bzptYXJpYUBhY21lLmV4YW1wbGUNClNUQVRVUzpDT05GSVJNRUQNCkVORDpWRVZFTlQNCkVO
+RDpWQ0FMRU5EQVINCg==
+
+--===============4389728526390094687==--
