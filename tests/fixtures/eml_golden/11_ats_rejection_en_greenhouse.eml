@@ -1,0 +1,14 @@
+Message-ID: <golden-11@greenhouse.io>
+From: BetaCorp Recruiting <no-reply@greenhouse.io>
+To: candidate@example.invalid
+Subject: Update on your application at BetaCorp
+Date: Fri, 11 Dec 2026 10:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=greenhouse.io; s=s1
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Thank you for applying to BetaCorp.
+
+After careful review, we have decided not to move forward with your applicati=
+on at this time.

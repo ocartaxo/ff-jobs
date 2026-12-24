@@ -13,6 +13,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ff_jobs.schemas import (
+    ApplicationStage,
+    EmailCategory,
+    EmailClassification,
+    RawEmailEnvelope,
+)
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -36,6 +43,10 @@ class JobNotFoundError(FFJobsDBError, LookupError):
 
 class InvalidStateTransitionError(FFJobsDBError, ValueError):
     """Levantado em tentativas de transição inválida ou regressão de estado."""
+
+
+class ClassificationNotFoundError(FFJobsDBError, LookupError):
+    """Levantado quando uma classificação de e-mail não existe no banco."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +74,8 @@ class JobRecord:
     cv_generated_at: str | None
     applied_at: str | None
     updated_at: str
+    stage: ApplicationStage | None = None
+    stage_updated_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +86,65 @@ class ReadyQueueItem(JobRecord):
     duplicate_slugs: tuple[str, ...] = ()
 
 
-SCHEMA_SQL = """
+@dataclass(frozen=True, slots=True)
+class EmailSyncStateRecord:
+    """Cursor incremental IMAP por pasta (`email_sync_state`)."""
+
+    folder: str
+    uidvalidity: int | None
+    last_uid: int
+    last_synced_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class EmailMessageRecord:
+    """Evento imutável de e-mail sanitizado (`email_messages`)."""
+
+    message_id: str
+    uid: int | None
+    folder: str
+    thread_root_id: str
+    in_reply_to: str | None
+    sender: str
+    dkim_domain: str | None
+    subject: str
+    received_at: str
+    raw_sha256: str
+    envelope_json: str
+    created_at: str
+
+    def parse_envelope(self) -> RawEmailEnvelope:
+        """Desserializa e valida `envelope_json` como `RawEmailEnvelope`."""
+        return RawEmailEnvelope.model_validate_json(self.envelope_json)
+
+
+@dataclass(frozen=True, slots=True)
+class EmailClassificationRecord:
+    """Classificação versionada de um e-mail (`email_classifications`)."""
+
+    id: int
+    message_id: str
+    classifier_source: str
+    classifier_version: str
+    prompt_sha256: str | None
+    category: EmailCategory
+    confidence: float
+    company: str | None
+    role: str | None
+    event_date: str | None
+    next_step: str | None
+    application_key: str | None
+    job_slug: str | None
+    evidence_quote: str
+    needs_review: bool
+    synced_remote: bool
+    created_at: str
+
+
+_APPLICATION_STAGES_SQL = ", ".join(f"'{stage.value}'" for stage in ApplicationStage)
+_EMAIL_CATEGORIES_SQL = ", ".join(f"'{category.value}'" for category in EmailCategory)
+
+TABLES_SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS jobs (
     slug TEXT PRIMARY KEY CHECK (length(trim(slug)) > 0),
     company TEXT NOT NULL DEFAULT '',
@@ -83,7 +154,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     salary TEXT,
     hiring_models TEXT NOT NULL DEFAULT '[]',
     published_at TEXT,
-    raw_payload TEXT NOT NULL DEFAULT '{}',
+    raw_payload TEXT NOT NULL DEFAULT '{{}}',
     status TEXT NOT NULL DEFAULT 'NEW'
         CHECK (status IN ('NEW', 'READY_TO_APPLY', 'APPLIED')),
     match_score REAL,
@@ -96,20 +167,108 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT NOT NULL,
     cv_generated_at TEXT,
     applied_at TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    stage TEXT
+        CHECK (stage IS NULL OR stage IN ({_APPLICATION_STAGES_SQL})),
+    stage_updated_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS email_sync_state (
+    folder TEXT PRIMARY KEY CHECK (length(trim(folder)) > 0),
+    uidvalidity INTEGER CHECK (uidvalidity IS NULL OR uidvalidity >= 0),
+    last_uid INTEGER NOT NULL DEFAULT 0 CHECK (last_uid >= 0),
+    last_synced_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_messages (
+    message_id TEXT PRIMARY KEY CHECK (length(trim(message_id)) > 0),
+    uid INTEGER CHECK (uid IS NULL OR uid >= 0),
+    folder TEXT NOT NULL DEFAULT 'INBOX' CHECK (length(trim(folder)) > 0),
+    thread_root_id TEXT NOT NULL CHECK (length(trim(thread_root_id)) > 0),
+    in_reply_to TEXT,
+    sender TEXT NOT NULL DEFAULT '',
+    dkim_domain TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    received_at TEXT NOT NULL,
+    raw_sha256 TEXT NOT NULL CHECK (length(raw_sha256) = 64),
+    envelope_json TEXT NOT NULL DEFAULT '{{}}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_classifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL
+        REFERENCES email_messages(message_id) ON DELETE CASCADE,
+    classifier_source TEXT NOT NULL DEFAULT 'deterministic'
+        CHECK (classifier_source IN ('deterministic', 'llm')),
+    classifier_version TEXT NOT NULL CHECK (length(trim(classifier_version)) > 0),
+    prompt_sha256 TEXT,
+    category TEXT NOT NULL
+        CHECK (category IN ({_EMAIL_CATEGORIES_SQL})),
+    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    company TEXT,
+    role TEXT,
+    event_date TEXT,
+    next_step TEXT,
+    application_key TEXT,
+    job_slug TEXT
+        REFERENCES jobs(slug) ON DELETE SET NULL,
+    evidence_quote TEXT NOT NULL DEFAULT '',
+    needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+    synced_remote INTEGER NOT NULL DEFAULT 0 CHECK (synced_remote IN (0, 1)),
+    created_at TEXT NOT NULL,
+    UNIQUE(message_id, classifier_version)
+);
+"""
+
+INDEXES_SCHEMA_SQL = """
 CREATE INDEX IF NOT EXISTS idx_jobs_status_dismissed
     ON jobs (status, dismissed);
 
 CREATE INDEX IF NOT EXISTS idx_jobs_apply_url
     ON jobs (apply_url);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_stage
+    ON jobs (stage);
+
+CREATE INDEX IF NOT EXISTS idx_email_messages_thread_root
+    ON email_messages (thread_root_id);
+
+CREATE INDEX IF NOT EXISTS idx_email_messages_received_at
+    ON email_messages (received_at);
+
+CREATE INDEX IF NOT EXISTS idx_email_messages_folder_uid
+    ON email_messages (folder, uid);
+
+CREATE INDEX IF NOT EXISTS idx_email_messages_dkim_domain
+    ON email_messages (dkim_domain);
+
+CREATE INDEX IF NOT EXISTS idx_email_classifications_message_id
+    ON email_classifications (message_id);
+
+CREATE INDEX IF NOT EXISTS idx_email_classifications_category
+    ON email_classifications (category);
+
+CREATE INDEX IF NOT EXISTS idx_email_classifications_application_key
+    ON email_classifications (application_key);
+
+CREATE INDEX IF NOT EXISTS idx_email_classifications_job_slug
+    ON email_classifications (job_slug);
+
+CREATE INDEX IF NOT EXISTS idx_email_classifications_needs_review
+    ON email_classifications (needs_review);
 """
+
+# Mantido por compatibilidade com referências externas ao DDL completo.
+SCHEMA_SQL = f"{TABLES_SCHEMA_SQL}\n{INDEXES_SCHEMA_SQL}"
 
 
 def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
     raw_models = json.loads(row["hiring_models"]) if row["hiring_models"] else []
     raw_payload = json.loads(row["raw_payload"]) if row["raw_payload"] else {}
+    row_keys = row.keys()
+    raw_stage = row["stage"] if "stage" in row_keys else None
+    raw_stage_updated_at = row["stage_updated_at"] if "stage_updated_at" in row_keys else None
     return JobRecord(
         slug=str(row["slug"]),
         company=str(row["company"]),
@@ -134,6 +293,60 @@ def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
         ),
         applied_at=str(row["applied_at"]) if row["applied_at"] is not None else None,
         updated_at=str(row["updated_at"]),
+        stage=ApplicationStage(str(raw_stage)) if raw_stage is not None else None,
+        stage_updated_at=(
+            str(raw_stage_updated_at) if raw_stage_updated_at is not None else None
+        ),
+    )
+
+
+def _row_to_sync_state(row: sqlite3.Row) -> EmailSyncStateRecord:
+    return EmailSyncStateRecord(
+        folder=str(row["folder"]),
+        uidvalidity=int(row["uidvalidity"]) if row["uidvalidity"] is not None else None,
+        last_uid=int(row["last_uid"]),
+        last_synced_at=str(row["last_synced_at"]),
+    )
+
+
+def _row_to_email_message(row: sqlite3.Row) -> EmailMessageRecord:
+    return EmailMessageRecord(
+        message_id=str(row["message_id"]),
+        uid=int(row["uid"]) if row["uid"] is not None else None,
+        folder=str(row["folder"]),
+        thread_root_id=str(row["thread_root_id"]),
+        in_reply_to=str(row["in_reply_to"]) if row["in_reply_to"] is not None else None,
+        sender=str(row["sender"]),
+        dkim_domain=str(row["dkim_domain"]) if row["dkim_domain"] is not None else None,
+        subject=str(row["subject"]),
+        received_at=str(row["received_at"]),
+        raw_sha256=str(row["raw_sha256"]),
+        envelope_json=str(row["envelope_json"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_email_classification(row: sqlite3.Row) -> EmailClassificationRecord:
+    return EmailClassificationRecord(
+        id=int(row["id"]),
+        message_id=str(row["message_id"]),
+        classifier_source=str(row["classifier_source"]),
+        classifier_version=str(row["classifier_version"]),
+        prompt_sha256=str(row["prompt_sha256"]) if row["prompt_sha256"] is not None else None,
+        category=EmailCategory(str(row["category"])),
+        confidence=float(row["confidence"]),
+        company=str(row["company"]) if row["company"] is not None else None,
+        role=str(row["role"]) if row["role"] is not None else None,
+        event_date=str(row["event_date"]) if row["event_date"] is not None else None,
+        next_step=str(row["next_step"]) if row["next_step"] is not None else None,
+        application_key=(
+            str(row["application_key"]) if row["application_key"] is not None else None
+        ),
+        job_slug=str(row["job_slug"]) if row["job_slug"] is not None else None,
+        evidence_quote=str(row["evidence_quote"]),
+        needs_review=bool(row["needs_review"]),
+        synced_remote=bool(row["synced_remote"]),
+        created_at=str(row["created_at"]),
     )
 
 
@@ -193,9 +406,26 @@ class JobRepository:
             conn.close()
 
     def migrate(self) -> None:
-        """Executa migração idempotente criando a tabela `jobs` e seus índices."""
+        """Executa migração idempotente das tabelas `jobs` e do Event Store de e-mails."""
         with self.transaction() as conn:
-            conn.executescript(SCHEMA_SQL)
+            conn.executescript(TABLES_SCHEMA_SQL)
+
+            job_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info('jobs');").fetchall()
+            }
+            if "stage" not in job_columns:
+                conn.execute(
+                    f"""
+                    ALTER TABLE jobs
+                    ADD COLUMN stage TEXT
+                        CHECK (stage IS NULL OR stage IN ({_APPLICATION_STAGES_SQL}))
+                    """
+                )
+            if "stage_updated_at" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN stage_updated_at TEXT")
+
+            conn.executescript(INDEXES_SCHEMA_SQL)
 
     def get_job(self, slug: str) -> JobRecord | None:
         """Busca uma vaga pelo `slug`, ou retorna `None` se inexistente."""
@@ -417,7 +647,13 @@ class JobRepository:
             )
             return self._require_job_in_tx(conn, slug)
 
-    def mark_dismissed(self, slug: str, reason: str | None = None) -> JobRecord:
+    def mark_dismissed(
+        self,
+        slug: str,
+        reason: str | None = None,
+        *,
+        match_score: float | None = None,
+    ) -> JobRecord:
         """Marca `dismissed = 1` preservando o `status` atual."""
         now = self._now_iso()
         with self.transaction() as conn:
@@ -426,11 +662,29 @@ class JobRepository:
                 """
                 UPDATE jobs
                 SET dismissed = 1,
+                    match_score = COALESCE(?, match_score),
                     last_error = COALESCE(?, last_error),
                     updated_at = ?
                 WHERE slug = ?
                 """,
-                (reason, now, slug),
+                (match_score, reason, now, slug),
+            )
+            return self._require_job_in_tx(conn, slug)
+
+    def reopen_dismissed(self, slug: str) -> JobRecord:
+        """Reabre uma vaga descartada (`dismissed = 0`), limpando `last_error`."""
+        now = self._now_iso()
+        with self.transaction() as conn:
+            self._require_job_in_tx(conn, slug)
+            conn.execute(
+                """
+                UPDATE jobs
+                SET dismissed = 0,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE slug = ?
+                """,
+                (now, slug),
             )
             return self._require_job_in_tx(conn, slug)
 
@@ -503,6 +757,8 @@ class JobRepository:
                     cv_generated_at=rec.cv_generated_at,
                     applied_at=rec.applied_at,
                     updated_at=rec.updated_at,
+                    stage=rec.stage,
+                    stage_updated_at=rec.stage_updated_at,
                     duplicate_apply_url=bool(peers),
                     duplicate_slugs=peers,
                 )
@@ -533,3 +789,492 @@ class JobRepository:
                 (now, now, slug),
             )
             return self._require_job_in_tx(conn, slug)
+
+    def list_jobs(self) -> list[JobRecord]:
+        """Lista todas as vagas persistidas em ordem determinística por `slug`."""
+        with self.transaction() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY slug ASC").fetchall()
+        return [_row_to_job_record(row) for row in rows]
+
+    def update_job_stage(
+        self,
+        slug: str,
+        stage: ApplicationStage | None,
+        *,
+        stage_updated_at: str | None = None,
+        promote_to_applied: bool = False,
+    ) -> JobRecord:
+        """Atualiza projeção ortogonal `jobs.stage` e opcionalmente promove `READY_TO_APPLY`."""
+        now = self._now_iso()
+        effective_stage_ts = (stage_updated_at or now) if stage is not None else None
+
+        with self.transaction() as conn:
+            current = self._require_job_in_tx(conn, slug)
+            should_promote = promote_to_applied and current.status == JobStatus.READY_TO_APPLY
+            if should_promote:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'APPLIED',
+                        applied_at = COALESCE(applied_at, ?),
+                        stage = ?,
+                        stage_updated_at = ?,
+                        updated_at = ?
+                    WHERE slug = ?
+                    """,
+                    (
+                        effective_stage_ts or now,
+                        stage.value if stage is not None else None,
+                        effective_stage_ts,
+                        now,
+                        slug,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET stage = ?,
+                        stage_updated_at = ?,
+                        updated_at = ?
+                    WHERE slug = ?
+                    """,
+                    (
+                        stage.value if stage is not None else None,
+                        effective_stage_ts,
+                        now,
+                        slug,
+                    ),
+                )
+            return self._require_job_in_tx(conn, slug)
+
+    def apply_stage_projections(
+        self,
+        projections: Mapping[str, tuple[ApplicationStage, str, bool]],
+    ) -> dict[str, JobRecord]:
+        """Recalcula `jobs.stage` atomicamente a partir das projeções do Event Store.
+
+        Cada entrada mapeia `slug -> (stage, stage_updated_at, promote_to_applied)`.
+        Vagas ausentes em `projections` têm `stage` e `stage_updated_at` limpos para `NULL`.
+        """
+        now = self._now_iso()
+        updated: dict[str, JobRecord] = {}
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET stage = NULL,
+                    stage_updated_at = NULL
+                WHERE stage IS NOT NULL OR stage_updated_at IS NOT NULL
+                """
+            )
+            for slug in sorted(projections):
+                stage, stage_ts, promote = projections[slug]
+                current = self._require_job_in_tx(conn, slug)
+                if promote and current.status == JobStatus.READY_TO_APPLY:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'APPLIED',
+                            applied_at = COALESCE(applied_at, ?),
+                            stage = ?,
+                            stage_updated_at = ?,
+                            updated_at = ?
+                        WHERE slug = ?
+                        """,
+                        (stage_ts, stage.value, stage_ts, now, slug),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET stage = ?,
+                            stage_updated_at = ?,
+                            updated_at = ?
+                        WHERE slug = ?
+                        """,
+                        (stage.value, stage_ts, now, slug),
+                    )
+                updated[slug] = self._require_job_in_tx(conn, slug)
+        return updated
+
+    # ------------------------------------------------------------------
+    # Event Store de E-mails (`email_sync_state`, `email_messages`, `email_classifications`)
+    # ------------------------------------------------------------------
+
+    def get_email_sync_state(self, folder: str) -> EmailSyncStateRecord | None:
+        """Retorna o cursor incremental IMAP salvo para `folder`, ou `None`."""
+        clean_folder = folder.strip()
+        if not clean_folder:
+            raise ValueError("O campo 'folder' não pode ser vazio.")
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM email_sync_state WHERE folder = ?",
+                (clean_folder,),
+            ).fetchone()
+        return _row_to_sync_state(row) if row is not None else None
+
+    def upsert_email_sync_state(
+        self,
+        folder: str,
+        uidvalidity: int | None,
+        last_uid: int,
+    ) -> EmailSyncStateRecord:
+        """Atualiza o cursor incremental IMAP (reseta `last_uid` se `UIDVALIDITY` mudar)."""
+        clean_folder = folder.strip()
+        if not clean_folder:
+            raise ValueError("O campo 'folder' não pode ser vazio.")
+        if last_uid < 0:
+            raise ValueError("O campo 'last_uid' deve ser >= 0.")
+        if uidvalidity is not None and uidvalidity < 0:
+            raise ValueError("O campo 'uidvalidity' deve ser >= 0.")
+
+        now = self._now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO email_sync_state (folder, uidvalidity, last_uid, last_synced_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(folder) DO UPDATE SET
+                    last_uid = CASE
+                        WHEN email_sync_state.uidvalidity IS excluded.uidvalidity
+                            THEN MAX(email_sync_state.last_uid, excluded.last_uid)
+                        ELSE excluded.last_uid
+                    END,
+                    uidvalidity = excluded.uidvalidity,
+                    last_synced_at = excluded.last_synced_at
+                """,
+                (clean_folder, uidvalidity, last_uid, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM email_sync_state WHERE folder = ?",
+                (clean_folder,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_sync_state(row)
+
+    def append_email_message(self, envelope: RawEmailEnvelope) -> bool:
+        """Persiste envelope sanitizado imutável em `email_messages` via `INSERT OR IGNORE`.
+
+        Retorna `True` se a mensagem foi inserida agora, ou `False` se `message_id` já existia.
+        """
+        now = self._now_iso()
+        envelope_json = envelope.model_dump_json()
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO email_messages (
+                    message_id, uid, folder, thread_root_id, in_reply_to,
+                    sender, dkim_domain, subject, received_at, raw_sha256,
+                    envelope_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    envelope.message_id,
+                    envelope.uid,
+                    envelope.folder,
+                    envelope.thread_root_id,
+                    envelope.in_reply_to,
+                    envelope.sender,
+                    envelope.dkim_domain,
+                    envelope.subject,
+                    envelope.received_at,
+                    envelope.raw_sha256,
+                    envelope_json,
+                    now,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def get_email_message(self, message_id: str) -> EmailMessageRecord | None:
+        """Busca uma mensagem imutável pelo `message_id`, ou retorna `None`."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM email_messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        return _row_to_email_message(row) if row is not None else None
+
+    def list_email_messages(
+        self,
+        *,
+        folder: str | None = None,
+        thread_root_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[EmailMessageRecord]:
+        """Lista mensagens persistidas ordenadas por `(received_at, message_id)`."""
+        if limit is not None and limit < 0:
+            raise ValueError("O parâmetro 'limit' deve ser >= 0.")
+        if limit == 0:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if folder is not None:
+            clauses.append("folder = ?")
+            params.append(folder)
+        if thread_root_id is not None:
+            clauses.append("thread_root_id = ?")
+            params.append(thread_root_id)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = "LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(limit)
+
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT *
+                FROM email_messages
+                {where_sql}
+                ORDER BY received_at ASC, message_id ASC
+                {limit_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_email_message(row) for row in rows]
+
+    def find_thread_root_by_message_ids(self, message_ids: Sequence[str]) -> str | None:
+        """Procura o `thread_root_id` existente para o primeiro ancestral já salvo no banco."""
+        cleaned = [mid.strip() for mid in message_ids if mid and mid.strip()]
+        if not cleaned:
+            return None
+
+        placeholders = ", ".join("?" for _ in cleaned)
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT message_id, thread_root_id
+                FROM email_messages
+                WHERE message_id IN ({placeholders})
+                """,
+                tuple(cleaned),
+            ).fetchall()
+
+        found = {str(row["message_id"]): str(row["thread_root_id"]) for row in rows}
+        for mid in cleaned:
+            if mid in found:
+                return found[mid]
+        return None
+
+    def record_email_classification(
+        self,
+        message_id: str,
+        classification: EmailClassification,
+        *,
+        application_key: str | None = None,
+        job_slug: str | None = None,
+        needs_review: bool | None = None,
+        synced_remote: bool = False,
+    ) -> tuple[EmailClassificationRecord, bool]:
+        """Persiste classificação versionada idempotente por `(message_id, classifier_version)`.
+
+        Retorna `(record, inserted)` onde `inserted=False` indica que já havia classificação
+        para o mesmo par `(message_id, classifier_version)`.
+        """
+        effective_app_key = (
+            application_key if application_key is not None else classification.application_key
+        )
+        effective_job_slug = job_slug if job_slug is not None else classification.job_slug
+        effective_needs_review = (
+            classification.needs_review if needs_review is None else bool(needs_review)
+        )
+        now = self._now_iso()
+
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO email_classifications (
+                    message_id, classifier_source, classifier_version, prompt_sha256,
+                    category, confidence, company, role, event_date, next_step,
+                    application_key, job_slug, evidence_quote,
+                    needs_review, synced_remote, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    classification.classifier_source,
+                    classification.classifier_version,
+                    classification.prompt_sha256,
+                    classification.category.value,
+                    float(classification.confidence),
+                    classification.company,
+                    classification.role,
+                    classification.event_date,
+                    classification.next_step,
+                    effective_app_key,
+                    effective_job_slug,
+                    classification.evidence_quote,
+                    1 if effective_needs_review else 0,
+                    1 if synced_remote else 0,
+                    now,
+                ),
+            )
+            inserted = cursor.rowcount == 1
+            row = conn.execute(
+                """
+                SELECT *
+                FROM email_classifications
+                WHERE message_id = ? AND classifier_version = ?
+                """,
+                (message_id, classification.classifier_version),
+            ).fetchone()
+            assert row is not None
+            return _row_to_email_classification(row), inserted
+
+    def get_email_classification(
+        self,
+        message_id: str,
+        classifier_version: str,
+    ) -> EmailClassificationRecord | None:
+        """Busca uma classificação específica por `(message_id, classifier_version)`."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM email_classifications
+                WHERE message_id = ? AND classifier_version = ?
+                """,
+                (message_id, classifier_version),
+            ).fetchone()
+        return _row_to_email_classification(row) if row is not None else None
+
+    def list_email_classifications(
+        self,
+        *,
+        message_id: str | None = None,
+        classifier_version: str | None = None,
+        category: EmailCategory | None = None,
+        company: str | None = None,
+        unmatched_only: bool = False,
+        needs_review_only: bool = False,
+        latest_only: bool = False,
+        limit: int | None = None,
+    ) -> list[EmailClassificationRecord]:
+        """Consulta classificações com filtros combináveis e opção de apenas última versão."""
+        if limit is not None and limit < 0:
+            raise ValueError("O parâmetro 'limit' deve ser >= 0.")
+        if limit == 0:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if latest_only:
+            clauses.append(
+                """
+                ec.id IN (
+                    SELECT MAX(id)
+                    FROM email_classifications
+                    GROUP BY message_id
+                )
+                """
+            )
+        if message_id is not None:
+            clauses.append("ec.message_id = ?")
+            params.append(message_id)
+        if classifier_version is not None:
+            clauses.append("ec.classifier_version = ?")
+            params.append(classifier_version)
+        if category is not None:
+            clauses.append("ec.category = ?")
+            params.append(category.value)
+        if company is not None and company.strip():
+            clauses.append("LOWER(COALESCE(ec.company, '')) LIKE ?")
+            params.append(f"%{company.strip().lower()}%")
+        if unmatched_only:
+            clauses.append("ec.job_slug IS NULL")
+        if needs_review_only:
+            clauses.append("ec.needs_review = 1")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = "LIMIT ?" if limit is not None else ""
+        if limit is not None:
+            params.append(limit)
+
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ec.*
+                FROM email_classifications AS ec
+                JOIN email_messages AS em ON em.message_id = ec.message_id
+                {where_sql}
+                ORDER BY em.received_at ASC, ec.id ASC
+                {limit_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_email_classification(row) for row in rows]
+
+    def update_classification_reconciliation(
+        self,
+        classification_id: int,
+        *,
+        application_key: str | None,
+        job_slug: str | None,
+    ) -> EmailClassificationRecord:
+        """Atualiza vínculo de reconciliação (`application_key`, `job_slug`) da classificação."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE email_classifications
+                SET application_key = ?,
+                    job_slug = ?
+                WHERE id = ?
+                """,
+                (application_key, job_slug, classification_id),
+            )
+            if cursor.rowcount == 0:
+                raise ClassificationNotFoundError(
+                    f"Classificação não encontrada: id={classification_id}"
+                )
+            row = conn.execute(
+                "SELECT * FROM email_classifications WHERE id = ?",
+                (classification_id,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_email_classification(row)
+
+    def mark_classification_synced_remote(
+        self,
+        classification_id: int,
+    ) -> EmailClassificationRecord:
+        """Marca uma classificação como sincronizada com o Rebase (`synced_remote = 1`)."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE email_classifications
+                SET synced_remote = 1
+                WHERE id = ?
+                """,
+                (classification_id,),
+            )
+            if cursor.rowcount == 0:
+                raise ClassificationNotFoundError(
+                    f"Classificação não encontrada: id={classification_id}"
+                )
+            row = conn.execute(
+                "SELECT * FROM email_classifications WHERE id = ?",
+                (classification_id,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_email_classification(row)
+
+    def find_job_slug_for_thread(self, thread_root_id: str) -> str | None:
+        """Retorna `job_slug` já reconciliado em qualquer mensagem da mesma thread."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT ec.job_slug
+                FROM email_classifications AS ec
+                JOIN email_messages AS em ON em.message_id = ec.message_id
+                WHERE em.thread_root_id = ?
+                  AND ec.job_slug IS NOT NULL
+                  AND ec.needs_review = 0
+                ORDER BY ec.id DESC
+                LIMIT 1
+                """,
+                (thread_root_id,),
+            ).fetchone()
+        return str(row["job_slug"]) if row is not None else None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -78,6 +79,29 @@ def _write_json(path: Path, data: Any) -> None:
     )
 
 
+def _extract_job_spec_with_optional_context(
+    llm_client: LLMClient,
+    *,
+    job_payload: Mapping[str, Any],
+    evidence_graph: EvidenceGraph,
+    candidate_context: Mapping[str, Any] | None,
+) -> Any:
+    sig = inspect.signature(llm_client.extract_job_spec)
+    accepts_context = "candidate_context" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_context:
+        return llm_client.extract_job_spec(
+            job_payload=job_payload,
+            evidence_graph=evidence_graph,
+            candidate_context=candidate_context,
+        )
+    return llm_client.extract_job_spec(
+        job_payload=job_payload,
+        evidence_graph=evidence_graph,
+    )
+
+
 def process_new_job(
     *,
     job: JobRecord,
@@ -103,9 +127,11 @@ def process_new_job(
     job_payload = _compose_job_payload(job)
 
     try:
-        job_spec = llm_client.extract_job_spec(
+        job_spec = _extract_job_spec_with_optional_context(
+            llm_client,
             job_payload=job_payload,
             evidence_graph=evidence_graph,
+            candidate_context=candidate_context,
         )
     except (LLMConfigurationError, LLMQuotaExceededError):
         raise
@@ -136,13 +162,14 @@ def process_new_job(
     # Hard-Blocker Gate: descarta imediatamente sem gastar tokens gerando CV
     if not decision.approved:
         reason = "; ".join(decision.reasons)
-        repository.mark_dismissed(job.slug, reason=reason)
+        score = round(decision.weighted_score, 4)
+        repository.mark_dismissed(job.slug, reason=reason, match_score=score)
         return JobBuildOutcome(
             slug=job.slug,
             company=job.company,
             title=job.title,
             outcome="DISMISSED",
-            match_score=round(decision.weighted_score, 4),
+            match_score=score,
             must_have_coverage=round(decision.must_have_coverage, 4),
             cycles_used=0,
             reason=reason,

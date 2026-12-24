@@ -14,11 +14,22 @@ from urllib.parse import quote
 
 import httpx
 
+from ff_jobs.schemas import EmailCategory
+
 DEFAULT_BASE_URL: Final[str] = "https://rebasedev.com.br"
 REBASE_TOKEN_ENV_VAR: Final[str] = "REBASE_API_TOKEN"
 MAX_SKILLS_PER_QUERY: Final[int] = 10
 PROACTIVE_RATELIMIT_THRESHOLD: Final[int] = 2
 APPLIED_REMOTE_STAGES: Final[frozenset[str]] = frozenset({"aplicada", "processo", "oferta"})
+ALLOWED_REMOTE_STAGES: Final[frozenset[str]] = frozenset(
+    {"guardada", "aplicada", "processo", "oferta", "encerrada"}
+)
+CATEGORY_TO_REBASE_STAGE: Final[dict[EmailCategory, str]] = {
+    EmailCategory.ASSESSMENT: "processo",
+    EmailCategory.INTERVIEW: "processo",
+    EmailCategory.OFFER: "oferta",
+    EmailCategory.REJECTION: "encerrada",
+}
 
 
 def _utc_now() -> datetime:
@@ -662,22 +673,47 @@ class RebaseClient:
             )
         return tracked
 
-    def mark_job_applied(
+    def get_external_jobs(self) -> list[dict[str, Any]]:
+        """Lista as vagas externas registradas na conta (`GET /api/v1/eu/externas`)."""
+        payload = self._request_json("GET", "/api/v1/eu/externas")
+        raw_items = payload.get("data", [])
+        if not isinstance(raw_items, list):
+            raise RebaseAPIError("Formato inválido na resposta de GET /api/v1/eu/externas.")
+        return [dict(item) for item in raw_items if isinstance(item, dict)]
+
+    def update_job_stage(
         self,
         slug: str,
+        etapa: str,
         nota: str | None = None,
+        *,
         proximo_passo: str | None = None,
         prazo: str | None = None,
+        vez: str | None = None,
+        **extra_fields: Any,
     ) -> dict[str, Any]:
-        """Sincroniza vaga como `aplicada` (`PUT /api/v1/eu/vagas/{slug}`) sem `versao_do_cv`."""
+        """Atualiza etapa de vaga (`PUT /api/v1/eu/vagas/{slug}`) bloqueando `versao_do_cv`."""
         clean_slug = slug.strip()
         if not clean_slug:
             raise ValueError("O 'slug' da vaga não pode ser vazio.")
 
-        body: dict[str, Any] = {
-            "etapa": "aplicada",
-            "vez": "empresa",
-        }
+        clean_etapa = etapa.strip().lower()
+        if clean_etapa not in ALLOWED_REMOTE_STAGES:
+            raise RebaseInvalidParamsError(
+                f"Etapa remota inválida para o Rebase Jobs: {etapa!r} "
+                f"(permitidas: {sorted(ALLOWED_REMOTE_STAGES)!r})."
+            )
+
+        if "versao_do_cv" in extra_fields:
+            raise RebaseInvalidParamsError(
+                "O campo 'versao_do_cv' é estritamente proibido em PUT /api/v1/eu/vagas/{slug}."
+            )
+
+        body: dict[str, Any] = {"etapa": clean_etapa}
+        if vez is not None and vez.strip():
+            body["vez"] = vez.strip()
+        elif clean_etapa in ("aplicada", "processo"):
+            body["vez"] = "empresa"
         if nota is not None and nota.strip():
             body["nota"] = nota.strip()
         if proximo_passo is not None and proximo_passo.strip():
@@ -693,6 +729,23 @@ class RebaseClient:
         )
         data = payload.get("data")
         return dict(data) if isinstance(data, dict) else payload
+
+    def mark_job_applied(
+        self,
+        slug: str,
+        nota: str | None = None,
+        proximo_passo: str | None = None,
+        prazo: str | None = None,
+    ) -> dict[str, Any]:
+        """Sincroniza vaga como `aplicada` (`PUT /api/v1/eu/vagas/{slug}`) sem `versao_do_cv`."""
+        return self.update_job_stage(
+            slug=slug,
+            etapa="aplicada",
+            nota=nota,
+            proximo_passo=proximo_passo,
+            prazo=prazo,
+            vez="empresa",
+        )
 
     def hide_job(self, slug: str) -> dict[str, Any]:
         """Oculta vaga no catálogo da conta (`PUT /api/v1/eu/ocultas/{slug}`)."""

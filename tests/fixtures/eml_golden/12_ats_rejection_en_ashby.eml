@@ -1,0 +1,14 @@
+Message-ID: <golden-12@ashbyhq.com>
+From: NovaLabs <no-reply@ashbyhq.com>
+To: candidate@example.invalid
+Subject: Your application for Distributed Systems Engineer
+Date: Sat, 12 Dec 2026 11:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=ashbyhq.com; s=s1
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Hello,
+
+We appreciate your interest, however we are pursuing other candidates whose b=
+ackground aligns more closely with this role.

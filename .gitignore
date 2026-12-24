@@ -11,6 +11,7 @@ config/filters.yaml
 config/sources.yaml
 config/business_metrics.yaml
 config/business_metrics.json
+config/email.yaml
 
 # Runtime state & generated artifacts
 data/

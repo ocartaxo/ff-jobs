@@ -1,0 +1,16 @@
+Message-ID: <golden-01@greenhouse.io>
+From: Acme Recruiting <no-reply@greenhouse.io>
+To: candidate@example.invalid
+Subject: Thank you for applying for Senior Backend Engineer at Acme
+Date: Tue, 01 Dec 2026 10:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=greenhouse.io; s=s1
+Return-Path: <bounces@greenhouse-mail.io>
+Auto-Submitted: auto-generated
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hi Candidate,
+
+We have received your application for Senior Backend Engineer at Acme.
+Our team will review your profile and reach out soon.

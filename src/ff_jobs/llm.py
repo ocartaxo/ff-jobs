@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -12,9 +13,18 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from ff_jobs.schemas import CVData, EvidenceGraph, JobSpec
+from ff_jobs.email_client import scrub_pii
+from ff_jobs.schemas import (
+    CVData,
+    EmailCategory,
+    EmailClassification,
+    EvidenceGraph,
+    JobSpec,
+    RawEmailEnvelope,
+    StrictSchema,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -51,7 +61,9 @@ DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-gemma-4",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
 )
 
 DEFAULT_CLAUDE_FALLBACK_MODELS: Final[tuple[str, ...]] = (
@@ -83,9 +95,13 @@ _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
     "gemini-hydrogen": "gemini-4-hydrogen",
     "helium": "gemini-helium",
     "gemini-helium": "gemini-helium",
-    "gemma": "gemini-gemma-4",
-    "gemma-4": "gemini-gemma-4",
-    "gemini-gemma-4": "gemini-gemma-4",
+    "flash-lite": "gemini-3.5-flash-lite",
+    "3.5-flash-lite": "gemini-3.5-flash-lite",
+    "gemma": "gemma-4-31b-it",
+    "gemma-4": "gemma-4-31b-it",
+    "gemma-4-31b": "gemma-4-31b-it",
+    "gemma-4-26b": "gemma-4-26b-a4b-it",
+    "gemini-gemma-4": "gemma-4-31b-it",
 }
 
 _CLAUDE_MODEL_ALIASES: Final[dict[str, str]] = {
@@ -129,7 +145,22 @@ SUPPORTED_MODELS: Final[
         ),
         SupportedModelInfo("gemini", "gemini-3.8-flash", (), "Workhorse rápido Gemini 3.8"),
         SupportedModelInfo(
-            "gemini", "gemini-gemma-4", ("gemma", "gemma-4"), "Fallback leve Gemma 4"
+            "gemini",
+            "gemini-3.5-flash-lite",
+            ("flash-lite",),
+            "Fallback econômico Gemini 3.5 Flash Lite",
+        ),
+        SupportedModelInfo(
+            "gemini",
+            "gemma-4-31b-it",
+            ("gemma", "gemma-4", "gemma-4-31b"),
+            "Fallback aberto Gemma 4 31B hospedado",
+        ),
+        SupportedModelInfo(
+            "gemini",
+            "gemma-4-26b-a4b-it",
+            ("gemma-4-26b",),
+            "Fallback leve Gemma 4 26B MoE hospedado",
         ),
     ),
     "claude": (
@@ -292,15 +323,31 @@ class LLMOutputValidationError(LLMError):
     """Saída do LLM violou o schema JSON estrito do Pydantic."""
 
 
+EMAIL_CLASSIFIER_PROMPT_VERSION: Final[str] = "llm-v1"
+
+
+class LLMEmailClassificationOutput(StrictSchema):
+    """Saída JSON estrita esperada do LLM ao classificar um e-mail de recrutamento."""
+
+    category: EmailCategory
+    evidence_quote: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    company: str | None = None
+    role: str | None = None
+    event_date: str | None = None
+    next_step: str | None = None
+
+
 @runtime_checkable
 class LLMClient(Protocol):
-    """Protocolo limpo para extração de `JobSpec` e síntese estrita de `CVData`."""
+    """Protocolo limpo para extração de `JobSpec`, síntese de `CVData` e triagem de e-mail."""
 
     def extract_job_spec(
         self,
         *,
         job_payload: Mapping[str, Any],
         evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
     ) -> JobSpec:
         """Analisa o anúncio da vaga e retorna `JobSpec` estrito."""
 
@@ -315,6 +362,15 @@ class LLMClient(Protocol):
         previous_cv_data: CVData | None = None,
     ) -> CVData:
         """Gera ou corrige `CVData` em JSON estrito sem jamais tocar em arquivos `.tex`."""
+
+    def classify_recruitment_email(
+        self,
+        *,
+        envelope: RawEmailEnvelope,
+        thread_context: Sequence[Mapping[str, Any]] = (),
+        known_companies: Sequence[str] = (),
+    ) -> EmailClassification:
+        """Classifica e-mail de recrutamento em JSON estrito com `temperature=0.0`."""
 
 
 def to_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
@@ -407,25 +463,82 @@ def _compact_evidence_items(evidence_graph: EvidenceGraph) -> list[dict[str, Any
     return items
 
 
+def _compact_candidate_profile(
+    candidate_context: Mapping[str, Any] | None,
+    evidence_graph: EvidenceGraph,
+) -> dict[str, Any]:
+    """Extrai perfil enxuto do candidato (localização e fatos) para evitar falsos blockers."""
+    profile: dict[str, Any] = {}
+    if isinstance(candidate_context, Mapping):
+        locations: list[str] = []
+        experiences = candidate_context.get("experiences")
+        if isinstance(experiences, list):
+            for exp in experiences:
+                if isinstance(exp, Mapping):
+                    loc = exp.get("location")
+                    if isinstance(loc, str) and loc.strip() and loc.strip() not in locations:
+                        locations.append(loc.strip())
+        if locations:
+            profile["locations"] = locations
+
+        education = candidate_context.get("education")
+        if isinstance(education, list):
+            edu_summaries = [
+                f"{e.get('degree', '')} - {e.get('institution', '')}".strip(" -")
+                for e in education
+                if isinstance(e, Mapping)
+            ]
+            edu_summaries = [s for s in edu_summaries if s]
+            if edu_summaries:
+                profile["education"] = edu_summaries
+
+    declared_facts = [
+        item.term for item in evidence_graph.items if item.source_type == "declared_metric"
+    ]
+    if declared_facts:
+        profile["declared_facts"] = declared_facts
+
+    return profile
+
+
 def _build_job_spec_prompts(
     job_payload: Mapping[str, Any],
     evidence_graph: EvidenceGraph,
+    candidate_context: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
-    known_terms = sorted({item.term for item in evidence_graph.items})
+    known_terms = sorted(
+        {item.term for item in evidence_graph.items if item.source_type == "code_authored"}
+    )
+    candidate_profile = _compact_candidate_profile(candidate_context, evidence_graph)
     system_prompt = (
         "Você é um analisador técnico determinístico de vagas de engenharia de software. "
         "Extraia exclusivamente em JSON aderente ao schema JobSpec:\n"
-        "- hard_blockers: restrições eliminatórias explícitas (ex.: cidadania/visto obrigatório "
-        "fora do Brasil, trabalho presencial exclusivo fora do país, stack incompatível).\n"
-        "- must_haves: tecnologias e competências obrigatórias.\n"
-        "- nice_to_haves: diferenciais técnicos.\n"
+        "- hard_blockers: liste APENAS barreiras eliminatórias reais que INCOMPATIBILIZAM a vaga "
+        "com o perfil do candidato em candidate_profile (ex.: cidadania/visto/residência "
+        "obrigatória fora do Brasil/LATAM como 'US citizen only' ou 'must reside in US/EU', "
+        "trabalho presencial exclusivo fora da cidade do candidato, ou idioma exigido que o "
+        "candidato não possui). NUNCA inclua em hard_blockers requisitos que o candidato já "
+        "atende (ex.: residir no Brasil/LATAM, trabalhar remoto do Brasil, proficiência em "
+        "inglês quando o perfil declara Inglês avançado/C1, ou requisitos técnicos/anos de "
+        "experiência). Se não houver barreira incompatível com o candidato, retorne lista vazia.\n"
+        "- must_haves: lista concisa de tecnologias e competências técnicas ATÔMICAS e "
+        "obrigatórias (1 a 3 palavras por item, sem frases longas, sem 'X+ years of', sem "
+        "soft skills, sem idioma e sem localização). Sempre que um requisito técnico "
+        "corresponder a um termo em candidate_verified_terms, USE EXATAMENTE o mesmo nome "
+        "listado em candidate_verified_terms (ex.: 'Python', 'Java', 'Kotlin', 'Spring Boot', "
+        "'PostgreSQL', 'SQL', 'AWS', 'Docker', 'Terraform').\n"
+        "- nice_to_haves: diferenciais técnicos atômicos (mesma regra de granularidade e uso "
+        "dos nomes de candidate_verified_terms).\n"
         "- detected_language: 'pt' ou 'en' conforme o idioma predominante do anúncio."
     )
+    user_payload: dict[str, Any] = {
+        "job": _compact_job_payload(job_payload),
+        "candidate_verified_terms": known_terms,
+    }
+    if candidate_profile:
+        user_payload["candidate_profile"] = candidate_profile
     user_prompt = json.dumps(
-        {
-            "job": _compact_job_payload(job_payload),
-            "candidate_verified_terms": known_terms,
-        },
+        user_payload,
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -470,6 +583,73 @@ def _build_cv_synthesis_prompts(
         payload["previous_cv_data"] = previous_cv_data.model_dump(mode="json")
 
     return system_prompt, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _build_email_classification_prompts(
+    *,
+    envelope: RawEmailEnvelope,
+    thread_context: Sequence[Mapping[str, Any]],
+    known_companies: Sequence[str],
+) -> tuple[str, str, str]:
+    """Monta prompts PII-safe e retorna `(system_prompt, user_prompt, prompt_sha256)`."""
+    system_prompt = (
+        "Você é um classificador determinístico de e-mails de recrutamento (PT-BR e EN). "
+        "Classifique o e-mail exclusivamente em uma das categorias de EmailCategory:\n"
+        "- APPLICATION_SENT: confirmação de recebimento de candidatura.\n"
+        "- ASSESSMENT: convite ou envio de teste técnico, desafio ou avaliação.\n"
+        "- INTERVIEW: convite, agendamento ou confirmação de entrevista/conversa técnica ou RH.\n"
+        "- OFFER: proposta formal ou oferta de emprego.\n"
+        "- REJECTION: recusa, negativa ou encerramento sem avanço do candidato.\n"
+        "- OTHER_UPDATE: atualização operacional relevante (ex.: cancelamento/reagendamento, "
+        "dúvida de recrutador, pedido de documentos) sem mudar a etapa para oferta/rejeição.\n"
+        "- NOT_RECRUITMENT: alertas genéricos de vagas, newsletters, OTPs, faturas, spam ou "
+        "e-mails sem relação com uma candidatura real do usuário.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n"
+        "1. Para qualquer categoria diferente de NOT_RECRUITMENT, `evidence_quote` DEVE ser "
+        "uma citação literal e exata copiada do campo `subject`, `body_sanitized` ou "
+        "`calendar_invites` que comprova a classificação. Nunca invente ou parafraseie.\n"
+        "2. Seja conservador em `confidence` (0.0 a 1.0). Em caso de dúvida, reduza a confiança.\n"
+        "3. Retorne `company`, `role`, `event_date` (ISO-8601 se presente) e `next_step` como "
+        "null quando não houver evidência clara."
+    )
+    prompt_sha256 = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+
+    sanitized_thread: list[dict[str, Any]] = []
+    for item in thread_context:
+        entry: dict[str, Any] = {}
+        for key in ("received_at", "sender", "subject", "category", "company", "role", "snippet"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                entry[key] = scrub_pii(val.strip())[:400]
+        if entry:
+            sanitized_thread.append(entry)
+
+    sanitized_invites = [
+        {
+            "method": inv.method,
+            "summary": scrub_pii(inv.summary) if inv.summary else None,
+            "dtstart": inv.dtstart,
+            "organizer": inv.organizer,
+            "status": inv.status,
+        }
+        for inv in envelope.calendar_invites
+    ]
+
+    payload: dict[str, Any] = {
+        "email": {
+            "sender": envelope.sender,
+            "sender_name": scrub_pii(envelope.sender_name) if envelope.sender_name else None,
+            "dkim_domain": envelope.dkim_domain,
+            "received_at": envelope.received_at,
+            "subject": scrub_pii(envelope.subject),
+            "calendar_invites": sanitized_invites,
+            "body_sanitized": scrub_pii(envelope.body_sanitized)[:8000],
+        },
+        "thread_context": sanitized_thread[-5:],
+        "known_companies": sorted({c.strip() for c in known_companies if c and c.strip()})[:100],
+    }
+    user_prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return system_prompt, user_prompt, prompt_sha256
 
 
 def _is_unrecoverable_model_quota_429(response: httpx.Response) -> bool:
@@ -566,6 +746,7 @@ class StructuredHTTPLLMClient:
         self._max_retries_timeout = max(0, max_retries_timeout)
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
         self._explicit_model = bool(model and model.strip())
+        self._unusable_models: set[str] = set()
 
         default_http_timeout = httpx.Timeout(
             DEFAULT_LLM_READ_TIMEOUT,
@@ -701,6 +882,13 @@ class StructuredHTTPLLMClient:
             attempt_429 += 1
             self._sleep_fn(delay)
 
+    def _build_candidate_models(self, fallback_chain: tuple[str, ...]) -> tuple[str, ...]:
+        if self._explicit_model:
+            return (self.model,)
+        ordered = (self.model, *(m for m in fallback_chain if m != self.model))
+        usable = tuple(m for m in ordered if m not in self._unusable_models)
+        return usable or ordered
+
     def _call_structured(
         self,
         *,
@@ -708,27 +896,24 @@ class StructuredHTTPLLMClient:
         model_cls: type[TModel],
         system_prompt: str,
         user_prompt: str,
+        temperature_override: float | None = None,
     ) -> TModel:
         strict_schema = to_strict_json_schema(model_cls)
+        effective_temperature = (
+            self.temperature if temperature_override is None else float(temperature_override)
+        )
 
         if self.provider == "openai":
-            candidate_models: tuple[str, ...] = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_OPENAI_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            candidate_models = self._build_candidate_models(DEFAULT_OPENAI_FALLBACK_MODELS)
             response: httpx.Response | None = None
-            tried_models: list[str] = []
+            tried_details: list[str] = []
             last_timeout_err: LLMConfigurationError | None = None
+            last_429_response: httpx.Response | None = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 request_body: dict[str, Any] = {
                     "model": candidate_model,
-                    "temperature": self.temperature,
+                    "temperature": effective_temperature,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
@@ -746,6 +931,7 @@ class StructuredHTTPLLMClient:
                     resp = self._post_with_retry_429("/chat/completions", request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
@@ -755,27 +941,38 @@ class StructuredHTTPLLMClient:
                     no_temp_body = {k: v for k, v in request_body.items() if k != "temperature"}
                     resp = self._post_with_retry_429("/chat/completions", no_temp_body)
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia OpenAI ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor OpenAI.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor OpenAI-compatível (429; modelos "
-                    f"tentados: [{models_info}]): {response.text[:1200]}"
+                    f"tentados: [{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor "
                     f"OpenAI-compatível (modelos tentados: [{models_info}]): "
@@ -783,8 +980,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível: "
-                    f"{response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor OpenAI-compatível "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -796,20 +993,13 @@ class StructuredHTTPLLMClient:
         elif self.provider == "claude":
             # Anthropic Messages API (/v1/messages) com Structured Outputs via output_config.format
             claude_schema = to_strict_json_schema(model_cls)
-            candidate_models = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_CLAUDE_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            candidate_models = self._build_candidate_models(DEFAULT_CLAUDE_FALLBACK_MODELS)
             response = None
-            tried_models = []
+            tried_details = []
             last_timeout_err = None
+            last_429_response = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 request_body = {
                     "model": candidate_model,
                     "max_tokens": self._max_tokens,
@@ -822,35 +1012,49 @@ class StructuredHTTPLLMClient:
                         }
                     },
                 }
+                if temperature_override is not None:
+                    request_body["temperature"] = effective_temperature
                 try:
                     resp = self._post_with_retry_429("/v1/messages", request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504, 529) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia Claude ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Claude.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor Claude (429; modelos tentados: "
-                    f"[{models_info}]): {response.text[:1200]}"
+                    f"[{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor Claude "
                     f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
@@ -858,7 +1062,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor Claude: {response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor Claude "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -887,7 +1092,7 @@ class StructuredHTTPLLMClient:
                 "stream": False,
                 "format": ollama_schema,
                 "options": {
-                    "temperature": self.temperature,
+                    "temperature": effective_temperature,
                 },
             }
             response = self._post_with_retry_429("/api/chat", request_body)
@@ -933,20 +1138,15 @@ class StructuredHTTPLLMClient:
                 "responseMimeType": "application/json",
                 "responseJsonSchema": gemini_schema,
             }
-            candidate_models: tuple[str, ...] = (
-                (self.model,)
-                if self._explicit_model
-                else (
-                    self.model,
-                    *(m for m in DEFAULT_GEMINI_FALLBACK_MODELS if m != self.model),
-                )
-            )
+            if temperature_override is not None:
+                base_gen_config["temperature"] = effective_temperature
+            candidate_models = self._build_candidate_models(DEFAULT_GEMINI_FALLBACK_MODELS)
             response = None
-            tried_models: list[str] = []
-            last_timeout_err: LLMConfigurationError | None = None
+            tried_details = []
+            last_timeout_err = None
+            last_429_response = None
 
             for candidate_model in candidate_models:
-                tried_models.append(candidate_model)
                 gen_config = dict(base_gen_config)
                 if self.thinking_level and "gemma" not in candidate_model.lower():
                     gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
@@ -961,6 +1161,7 @@ class StructuredHTTPLLMClient:
                     resp = self._post_with_retry_429(model_path, request_body)
                 except LLMConfigurationError as exc:
                     if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                        tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
                     raise
@@ -977,27 +1178,38 @@ class StructuredHTTPLLMClient:
                     }
                     resp = self._post_with_retry_429(model_path, fallback_body)
 
+                tried_details.append(f"{candidate_model} (HTTP {resp.status_code})")
                 response = resp
+                if resp.status_code == 429:
+                    last_429_response = resp
+                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                        self._unusable_models.add(candidate_model)
+                elif resp.status_code == 404 and not self._explicit_model:
+                    self._unusable_models.add(candidate_model)
                 if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
                     continue
                 self.model = candidate_model
                 break
 
+            models_info = ", ".join(tried_details)
             if response is None:
                 if last_timeout_err is not None:
-                    models_info = ", ".join(tried_models)
                     raise LLMConfigurationError(
                         f"Timeout em toda a cadeia Gemini ([{models_info}]): {last_timeout_err}"
                     ) from last_timeout_err
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Gemini.")
-            if response.status_code == 429:
-                models_info = ", ".join(tried_models)
+            if response.status_code == 429 or (
+                response.status_code == 404
+                and not self._explicit_model
+                and last_429_response is not None
+            ):
+                quota_resp = response if response.status_code == 429 else last_429_response
+                assert quota_resp is not None
                 raise LLMQuotaExceededError(
                     f"Cota/rate limit excedido no provedor Gemini (429; modelos tentados: "
-                    f"[{models_info}]): {response.text[:1200]}"
+                    f"[{models_info}]): {quota_resp.text[:1200]}"
                 )
             if response.status_code in (401, 403, 404):
-                models_info = ", ".join(tried_models)
                 raise LLMConfigurationError(
                     f"Erro HTTP {response.status_code} de configuração/modelo no provedor Gemini "
                     f"(modelos tentados: [{models_info}]; ajuste FF_JOBS_LLM_MODEL se necessário): "
@@ -1005,7 +1217,8 @@ class StructuredHTTPLLMClient:
                 )
             if response.status_code >= 400:
                 raise LLMError(
-                    f"Erro HTTP {response.status_code} no provedor Gemini: {response.text[:1200]}"
+                    f"Erro HTTP {response.status_code} no provedor Gemini "
+                    f"(modelos tentados: [{models_info}]): {response.text[:1200]}"
                 )
             data = response.json()
             try:
@@ -1037,8 +1250,13 @@ class StructuredHTTPLLMClient:
         *,
         job_payload: Mapping[str, Any],
         evidence_graph: EvidenceGraph,
+        candidate_context: Mapping[str, Any] | None = None,
     ) -> JobSpec:
-        sys_prompt, usr_prompt = _build_job_spec_prompts(job_payload, evidence_graph)
+        sys_prompt, usr_prompt = _build_job_spec_prompts(
+            job_payload,
+            evidence_graph,
+            candidate_context=candidate_context,
+        )
         return self._call_structured(
             schema_name="job_spec",
             model_cls=JobSpec,
@@ -1069,6 +1287,39 @@ class StructuredHTTPLLMClient:
             model_cls=CVData,
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
+        )
+
+    def classify_recruitment_email(
+        self,
+        *,
+        envelope: RawEmailEnvelope,
+        thread_context: Sequence[Mapping[str, Any]] = (),
+        known_companies: Sequence[str] = (),
+    ) -> EmailClassification:
+        """Classifica e-mail sanitizado via JSON Schema estrito com `temperature=0.0`."""
+        sys_prompt, usr_prompt, prompt_sha256 = _build_email_classification_prompts(
+            envelope=envelope,
+            thread_context=thread_context,
+            known_companies=known_companies,
+        )
+        raw_out = self._call_structured(
+            schema_name="email_classification",
+            model_cls=LLMEmailClassificationOutput,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            temperature_override=0.0,
+        )
+        return EmailClassification(
+            category=raw_out.category,
+            classifier_source="llm",
+            classifier_version=f"{EMAIL_CLASSIFIER_PROMPT_VERSION}:{self.provider}/{self.model}",
+            evidence_quote=raw_out.evidence_quote,
+            confidence=raw_out.confidence,
+            company=raw_out.company,
+            role=raw_out.role,
+            event_date=raw_out.event_date,
+            next_step=raw_out.next_step,
+            prompt_sha256=prompt_sha256,
         )
 
 

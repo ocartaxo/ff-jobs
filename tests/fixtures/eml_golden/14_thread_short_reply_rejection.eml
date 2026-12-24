@@ -1,0 +1,19 @@
+Message-ID: <golden-14@greenhouse.io>
+From: no-reply@greenhouse.io
+To: candidate@example.invalid
+Subject: Re: Update
+Date: Mon, 14 Dec 2026 13:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=greenhouse.io; s=s1
+In-Reply-To: <golden-05@acme.example>
+References:
+ <golden-01@greenhouse.io> <golden-03@hackerrank.com> <golden-05@acme.example>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hi,
+
+Unfortunately we will not be proceeding with your application.
+
+On Fri, Dec 5, 2026 Maria Recruiter wrote:
+> Looking forward to our technical interview!

@@ -1,0 +1,16 @@
+Message-ID: <golden-02@gupy.io>
+From: CloudBR Talentos <nao-responda@gupy.io>
+To: candidate@example.invalid
+Subject: Recebemos sua candidatura na CloudBR
+Date: Wed, 02 Dec 2026 11:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=gupy.io; s=s1
+Return-Path: <bounces@gupy.io>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Ol=C3=A1,
+
+Recebemos sua candidatura para a vaga de Engenheiro Backend S=C3=AAnior na Cl=
+oudBR.
+Acompanhe o andamento pelo portal.

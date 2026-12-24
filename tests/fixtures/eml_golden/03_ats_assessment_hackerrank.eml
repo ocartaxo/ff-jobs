@@ -1,0 +1,16 @@
+Message-ID: <golden-03@hackerrank.com>
+From: HackerRank <support@hackerrank.com>
+To: candidate@example.invalid
+Subject: Coding Challenge for Senior Backend Engineer at Acme
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=hackerrank.com; s=s1
+In-Reply-To: <golden-01@greenhouse.io>
+References: <golden-01@greenhouse.io>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hello Candidate,
+
+Acme invited you to complete your coding challenge on HackerRank.
+Access link: https://hackerrank.com/test?token=secretAssessToken123

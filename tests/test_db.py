@@ -244,14 +244,30 @@ def test_pending_for_build_respects_attempts_dismissed_and_limit(repo: JobReposi
     for attempt in range(3):
         repo.record_build_failure("job-1", f"falha {attempt + 1}")
 
-    # job-2 é descartada (preservando status NEW)
-    dismissed_job = repo.mark_dismissed("job-2", reason="Hard blocker: visto obrigatório")
+    # job-2 é descartada (preservando status NEW e salvando match_score)
+    dismissed_job = repo.mark_dismissed(
+        "job-2",
+        reason="Hard blocker: visto obrigatório",
+        match_score=0.47,
+    )
     assert dismissed_job.dismissed is True
     assert dismissed_job.status == JobStatus.NEW
+    assert dismissed_job.match_score == pytest.approx(0.47)
     assert dismissed_job.last_error == "Hard blocker: visto obrigatório"
 
     pending = repo.list_pending_for_build(limit=10, max_attempts=3)
     assert [job.slug for job in pending] == ["job-3", "job-4"]
+
+    # reopen_dismissed devolve a vaga à fila elegível limpando last_error
+    reopened = repo.reopen_dismissed("job-2")
+    assert reopened.dismissed is False
+    assert reopened.last_error is None
+    assert [job.slug for job in repo.list_pending_for_build(limit=10, max_attempts=3)] == [
+        "job-2",
+        "job-3",
+        "job-4",
+    ]
+    repo.mark_dismissed("job-2", reason="Hard blocker: visto obrigatório")
 
     limited = repo.list_pending_for_build(limit=1, max_attempts=3)
     assert [job.slug for job in limited] == ["job-3"]

@@ -1,0 +1,27 @@
+Message-ID: <golden-06@cloudbr.example>
+From: =?utf-8?q?Jo=C3=A3o?= Pessoas <joao@cloudbr.example>
+To: candidate@example.invalid
+Subject: Convite: Entrevista =?utf-8?q?T=C3=A9cnica?= - CloudBR
+Date: Sun, 06 Dec 2026 15:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============8446596026535255872=="
+
+--===============8446596026535255872==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Segue o convite de calendário para nossa entrevista técnica.
+
+--===============8446596026535255872==
+Content-Type: text/calendar
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="invite.ics"
+MIME-Version: 1.0
+
+QkVHSU46VkNBTEVOREFSDQpWRVJTSU9OOjIuMA0KTUVUSE9EOlJFUVVFU1QNCkJFR0lOOlZFVkVO
+VA0KVUlEOmdvbGRlbi1ldnQtMDZAY2xvdWRici5leGFtcGxlDQpTVU1NQVJZOkVudHJldmlzdGEg
+VMOpY25pY2EgLSBFbmdlbmhlaXJvIEJhY2tlbmQNCkRUU1RBUlQ7VFpJRD1BbWVyaWNhL1Nhb19Q
+YXVsbzoyMDI2MTIxMVQxNDAwMDANCk9SR0FOSVpFUjptYWlsdG86am9hb0BjbG91ZGJyLmV4YW1w
+bGUNClNUQVRVUzpDT05GSVJNRUQNCkVORDpWRVZFTlQNCkVORDpWQ0FMRU5EQVINCg==
+
+--===============8446596026535255872==--

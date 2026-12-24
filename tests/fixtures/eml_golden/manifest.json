@@ -1,0 +1,94 @@
+{
+  "fixtures": [
+    {
+      "file": "01_ats_application_en_greenhouse.eml",
+      "expected_category": "APPLICATION_SENT",
+      "hard_negative": false
+    },
+    {
+      "file": "02_ats_application_pt_gupy.eml",
+      "expected_category": "APPLICATION_SENT",
+      "hard_negative": false
+    },
+    {
+      "file": "03_ats_assessment_hackerrank.eml",
+      "expected_category": "ASSESSMENT",
+      "hard_negative": false
+    },
+    {
+      "file": "04_ats_assessment_pt_lever.eml",
+      "expected_category": "ASSESSMENT",
+      "hard_negative": false
+    },
+    {
+      "file": "05_ics_interview_request_en.eml",
+      "expected_category": "INTERVIEW",
+      "hard_negative": false
+    },
+    {
+      "file": "06_ics_interview_request_pt.eml",
+      "expected_category": "INTERVIEW",
+      "hard_negative": false
+    },
+    {
+      "file": "07_ats_interview_invite_ashby.eml",
+      "expected_category": "INTERVIEW",
+      "hard_negative": false
+    },
+    {
+      "file": "08_ics_interview_cancel.eml",
+      "expected_category": "OTHER_UPDATE",
+      "hard_negative": false
+    },
+    {
+      "file": "09_ats_offer_en_greenhouse.eml",
+      "expected_category": "OFFER",
+      "hard_negative": false
+    },
+    {
+      "file": "10_ats_offer_pt_lever.eml",
+      "expected_category": "OFFER",
+      "hard_negative": false
+    },
+    {
+      "file": "11_ats_rejection_en_greenhouse.eml",
+      "expected_category": "REJECTION",
+      "hard_negative": false
+    },
+    {
+      "file": "12_ats_rejection_en_ashby.eml",
+      "expected_category": "REJECTION",
+      "hard_negative": false
+    },
+    {
+      "file": "13_ats_rejection_pt_gupy.eml",
+      "expected_category": "REJECTION",
+      "hard_negative": false
+    },
+    {
+      "file": "14_thread_short_reply_rejection.eml",
+      "expected_category": "REJECTION",
+      "hard_negative": false
+    },
+    {
+      "file": "15_hard_negative_linkedin_alert.eml",
+      "expected_category": "NOT_RECRUITMENT",
+      "hard_negative": true
+    },
+    {
+      "file": "16_hard_negative_indeed_digest.eml",
+      "expected_category": "NOT_RECRUITMENT",
+      "hard_negative": true
+    },
+    {
+      "file": "17_hard_negative_substack_newsletter.eml",
+      "expected_category": "NOT_RECRUITMENT",
+      "hard_negative": true
+    },
+    {
+      "file": "18_hard_negative_otp_security.eml",
+      "expected_category": "NOT_RECRUITMENT",
+      "hard_negative": true
+    }
+  ]
+}
