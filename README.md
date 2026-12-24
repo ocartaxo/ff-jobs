@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![LaTeX Engine](https://img.shields.io/badge/engine-LuaLaTeX-008080?logo=latex&logoColor=white)](templates/ats_optmized.tex)
 [![SQLite](https://img.shields.io/badge/state-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)](src/ff_jobs/db.py)
-[![Testes](https://img.shields.io/badge/pytest-37%20passed-2EA043?logo=pytest&logoColor=white)](tests/)
+[![Testes](https://img.shields.io/badge/pytest-64%20passed-2EA043?logo=pytest&logoColor=white)](tests/)
 [![Ruff](https://img.shields.io/badge/code%20style-ruff-D7FF64?logo=ruff&logoColor=black)](pyproject.toml)
 [![Licença](https://img.shields.io/badge/license-MIT-4B5563)](LICENSE)
 
@@ -191,6 +191,10 @@ stateDiagram-v2
 | `ff-jobs mark-applied` | `<slug>`, `--no-sync`, `--allow-from-new`, `--db-path` | Transiciona vaga para `APPLIED` no SQLite e envia `PUT /api/v1/eu/vagas/{slug}` (`etapa="aplicada"`, `vez="empresa"`, nota com `score` e `cv_sha256`). | ✅ Completo |
 | `ff-jobs dismiss` | `<slug>`, `--hide-remote`, `--reason`, `--db-path` | Marca `dismissed = 1` preservando `status` no SQLite; com `--hide-remote`, oculta a vaga na conta Rebase (`PUT /api/v1/eu/ocultas/{slug}`). | ✅ Completo |
 | `ff-jobs models` | `--provider`, `--llm-base-url` | Lista modelos suportados (**Gemini**, **Claude** Opus/Sonnet e **OpenAI** GPT-6/5/4.1) ou consulta `GET /api/tags` no **Ollama** (`--provider ollama`). | ✅ Completo |
+| `ff-jobs inbox-sync` | `--since-days`, `--limit`, `--dry-run`, `--sync-rebase`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Lê e-mails via IMAP estritamente *read-only* (`EXAMINE` + `BODY.PEEK[]`), sanitiza PII, classifica (Tier 1 determinístico + Tier 2 LLM *grounded*), reconcilia por thread, projeta `jobs.stage` e sincroniza etapas no Rebase somente com `--sync-rebase`. | ✅ Completo |
+| `ff-jobs inbox-replay` | `--reclassify`, `--version-suffix`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Recalcula deterministicamente reconciliações por thread e projeções `jobs.stage` a partir do Event Store local (`email_messages` + `email_classifications`), emitindo `state_sha256`. | ✅ Completo |
+| `ff-jobs stats` | `--export <arquivo.md\|.json>`, `--json`, `--ghosted-days`, `--db-path` | Exibe métricas do funil deduplicadas por `application_key` distinto com destaque para o **Contador de Rejeições**, taxas, *ghosting* (`> 30d`), medianas e quebra por empresa. | ✅ Completo |
+| `ff-jobs events` | `--category`, `--company`, `--unmatched`, `--needs-review`, `--limit` (`30`), `--db-path` | Inspeciona eventos classificados no Event Store com filtros combináveis para auditoria e revisão manual de itens `needs_review = 1`. | ✅ Completo |
 
 ### Integrações HTTP Consumidas
 
@@ -198,6 +202,8 @@ stateDiagram-v2
 | :--- | :--- | :--- | :---: |
 | **Rebase Jobs** | `GET /api/v1/meta` | Obtém e cacheia em memória os *slugs* oficiais (`skills`, `niveis`, `modelos`) e limites de paginação para pré-validação local *fail-fast*. | ✅ Completo |
 | **Rebase Jobs** | `GET /api/v1/eu/vagas` | Lista vagas acompanhadas da conta para deduplicação e promoção automática de etapas `aplicada`, `processo` e `oferta` para `APPLIED`. | ✅ Completo |
+| **Rebase Jobs** | `GET /api/v1/eu/externas` | Lista vagas externas da conta para reconciliação de eventos de e-mail sob `--sync-rebase`. | ✅ Completo |
+| **Servidor IMAP** | `IMAP4_SSL` (`EXAMINE` + `UID FETCH BODY.PEEK[]`) | Ingestão incremental *read-only* `(UIDVALIDITY, last_uid)` com fallback `SINCE <N>` e garantia de zero mutação na caixa de entrada. | ✅ Completo |
 | **Rebase Jobs** | `GET /api/v1/agent/jobs` | Coleta anúncios completos (`esconder_ocultas=true`, teto de `10` *skills*, omissão de parâmetros vazios e *throttling* em `X-RateLimit-Remaining <= 2`). | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/vagas/{slug}` | Registra candidatura externa (`etapa="aplicada"`, `vez="empresa"`) com filtro em nível de transporte que bloqueia a chave proibida `versao_do_cv`. | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/ocultas/{slug}` | Oculta vaga descartada no catálogo remoto quando acionado `ff-jobs dismiss <slug> --hide-remote`. | ✅ Completo |
@@ -405,6 +411,16 @@ O `ff-jobs` resolve parâmetros seguindo três regras determinísticas de preced
 | `FF_JOBS_EVIDENCE_PATH` | `--evidence-path` | `data/evidence_graph.json` | Caminho do cache JSON do grafo de evidências. |
 | `FF_JOBS_BASELINE_PATH` | `--baseline-path` | `data/baseline.json` | Caminho do cache JSON de calibração visual/geométrica do template LuaLaTeX. |
 | `FF_JOBS_OUTPUT_DIR` | `--output-dir` | `output` | Diretório raiz onde cada subpasta `<slug>/` recebe os artefatos auditados do currículo. |
+| `FF_JOBS_EMAIL_CONFIG` | `--email-config` (`inbox-sync`, `inbox-replay`) | `config/email.yaml` | Caminho do arquivo YAML de configuração do rastreador de e-mail (precedência: `defaults < YAML < FF_JOBS_EMAIL_* < CLI`). |
+| `FF_JOBS_EMAIL_USER` | — | *(obrigatória no IMAP)* | Usuário/endereço de login IMAP (nunca salvo em `config/email.yaml`). |
+| `FF_JOBS_EMAIL_PASSWORD` | — | *(obrigatória no IMAP)* | Senha ou *App Password* IMAP (nunca salva em `config/email.yaml`). |
+| `FF_JOBS_EMAIL_IMAP_HOST` | — | `""` (`imap.gmail.com` no exemplo) | Host do servidor IMAP4_SSL (alias: `FF_JOBS_EMAIL_HOST`). |
+| `FF_JOBS_EMAIL_IMAP_PORT` | — | `993` | Porta TLS do servidor IMAP4_SSL (alias: `FF_JOBS_EMAIL_PORT`). |
+| `FF_JOBS_EMAIL_FOLDERS` | — | `INBOX` | Lista separada por vírgulas de pastas IMAP monitoradas em modo `readonly=True`. |
+| `FF_JOBS_EMAIL_DEFAULT_SINCE_DAYS` | `--since-days` | `30` | Janela padrão em dias quando não há cursor incremental `(UIDVALIDITY, last_uid)`. |
+| `FF_JOBS_EMAIL_MIN_CONFIDENCE` | — | `0.75` | Confiança mínima exigida para projetar classificações LLM sem marcar `needs_review = 1`. |
+| `FF_JOBS_EMAIL_ATS_DOMAINS` | — | Lista canônica de ATS | Sobrepõe lista CSV de domínios ATS confiáveis para classificação Tier 1 (0 *tokens*). |
+| `FF_JOBS_EMAIL_IGNORE_SENDER_PATTERNS` | — | Padrões de ruído | Sobrepõe lista CSV de padrões de remetentes de ruído em massa bloqueados antes do LLM. |
 
 ### Propriedades dos Arquivos YAML (`config/`)
 
@@ -603,6 +619,37 @@ export FF_JOBS_LLM_TIMEOUT="240"
   --slug senior-backend-engineer-123
 ```
 
+### Opção 4: Rastreador de Candidaturas por E-mail (Privado com `--provider ollama`)
+
+Para manter 100% do conteúdo dos seus e-mails na própria máquina (zero envio para APIs externas), copie `config/email.example.yaml` para `config/email.yaml`, exporte suas credenciais IMAP exclusivamente por ambiente e combine `inbox-sync` com `--provider ollama`:
+
+```bash
+cp config/email.example.yaml config/email.yaml
+
+export FF_JOBS_EMAIL_USER="voce@exemplo.com"
+export FF_JOBS_EMAIL_PASSWORD="sua-app-password-imap"
+export FF_JOBS_EMAIL_IMAP_HOST="imap.gmail.com"
+
+# 1. Simulação segura sem escrita local nem remota (IMAP sempre readonly=True + BODY.PEEK[])
+.venv/bin/ff-jobs inbox-sync --since-days 30 --dry-run --provider ollama --model qwen3:14b
+
+# 2. Sincronização real local (grava Event Store sanitizado e projeta jobs.stage)
+.venv/bin/ff-jobs inbox-sync --since-days 30 --provider ollama --model qwen3:14b
+
+# 3. Opcional: sincroniza etapas reconciliadas (needs_review=0) no Rebase Jobs
+.venv/bin/ff-jobs inbox-sync --sync-rebase --provider ollama --model qwen3:14b
+
+# 4. Inspeciona eventos pendentes de revisão ou rejeições e consulta estatísticas do funil
+.venv/bin/ff-jobs events --needs-review --limit 30
+.venv/bin/ff-jobs events --category REJECTION --limit 30
+.venv/bin/ff-jobs stats --export output/tracker.md
+.venv/bin/ff-jobs stats --json
+
+# 5. Reexecuta projeções de forma determinística (ou reclassifica com nova versão de modelo)
+.venv/bin/ff-jobs inbox-replay
+.venv/bin/ff-jobs inbox-replay --reclassify --provider ollama --model gemma4:27b
+```
+
 ---
 
 ## 8. 📊 Auditoria, Qualidade e Verificação Fail-Closed
@@ -711,8 +758,11 @@ Todo PDF promovido para `READY_TO_APPLY` é acompanhado por um relatório JSON d
 mkdir -p ~/.config/ff-jobs ~/.config/systemd/user
 cat << 'EOF' > ~/.config/ff-jobs/env
 REBASE_API_TOKEN=rbj_seu_token_aqui
-FF_JOBS_LLM_PROVIDER=gemini
-GEMINI_API_KEY=sua_chave_gemini_aqui
+FF_JOBS_LLM_PROVIDER=ollama
+FF_JOBS_LLM_MODEL=qwen3:14b
+FF_JOBS_EMAIL_IMAP_HOST=imap.gmail.com
+FF_JOBS_EMAIL_USER=voce@exemplo.com
+FF_JOBS_EMAIL_PASSWORD=sua_app_password_imap
 EOF
 chmod 600 ~/.config/ff-jobs/env
 ```
@@ -721,7 +771,7 @@ chmod 600 ~/.config/ff-jobs/env
 
 ```ini
 [Unit]
-Description=FF-Jobs - Coleta e build determinístico de currículos LaTeX/PDF
+Description=FF-Jobs - Coleta, build de currículos e rastreamento de candidaturas por e-mail
 After=network-online.target
 
 [Service]
@@ -732,6 +782,8 @@ ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs index
 ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs fetch --max-pages 2
 ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs build --limit 5
 ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs queue --export output/fila.md
+ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs inbox-sync --provider ollama --model qwen3:14b
+ExecStart=%h/Projects/ff-jobs/.venv/bin/ff-jobs stats --export output/tracker.md
 ```
 
 ### 3. Timer Diário (`~/.config/systemd/user/ff-jobs.timer`) e Ativação
@@ -785,6 +837,7 @@ Todas as decisões estruturais e *trade-offs* de engenharia do projeto estão do
 * [ADR-0005: Renderização LaTeX Determinística e Verificador Único Fail-Closed de Cinco Gates](docs/adr/0005-renderizacao-latex-deterministica-e-verificador-fail-closed-de-cinco-gates.md)
 * [ADR-0006: Orquestração Fail-Closed do Pipeline de Build, Configuração YAML Tipada e CLI com Injeção de Dependências](docs/adr/0006-orquestracao-do-pipeline-de-build-configuracao-yaml-e-cli-injetavel.md)
 * [ADR-0007: Síntese Estruturada Multi-Provedor via HTTP (OpenAI, Gemini com Fallback e Ollama)](docs/adr/0007-sintese-estruturada-multi-provedor-llm-fallback-de-cota-e-suporte-a-ollama.md)
+* [ADR-0008: Rastreador de Candidaturas por E-mail com Event Sourcing Local, Classificação Híbrida e Replay Comutativo](docs/adr/0008-rastreador-de-candidaturas-por-email-event-sourcing-e-classificacao-hibrida.md)
 
 ### Roteiros Operacionais e Referências Internas
 

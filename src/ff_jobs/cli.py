@@ -14,10 +14,14 @@ from rich.table import Table
 from ff_jobs import __version__
 from ff_jobs.config import (
     DEFAULT_DB_PATH,
+    DEFAULT_EMAIL_CONFIG_PATH,
     DEFAULT_FILTERS_CONFIG_PATH,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_SOURCES_CONFIG_PATH,
+    EmailConfig,
     load_candidate_context,
+    load_email_config,
+    load_email_credentials,
     load_filters_config,
     load_sources_config,
 )
@@ -27,12 +31,22 @@ from ff_jobs.db import (
     JobStatus,
     ReadyQueueItem,
 )
+from ff_jobs.email_client import (
+    EmailClientError,
+    EmailProvider,
+    IMAPEmailClient,
+)
+from ff_jobs.email_tracker import (
+    inbox_replay,
+    sync_inbox,
+)
 from ff_jobs.evidence import (
     DEFAULT_EVIDENCE_GRAPH_PATH,
     build_evidence_graph_with_status,
 )
 from ff_jobs.llm import (
     LLMClient,
+    LLMConfigurationError,
     LLMError,
     create_llm_client_from_env,
     fetch_ollama_models,
@@ -40,9 +54,14 @@ from ff_jobs.llm import (
     normalize_ollama_base_url,
     normalize_provider_name,
 )
+from ff_jobs.metrics import (
+    compute_funnel_metrics,
+    export_funnel_metrics,
+    format_funnel_metrics_json,
+)
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
-from ff_jobs.schemas import EvidenceGraph
+from ff_jobs.schemas import EmailCategory, EvidenceGraph
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
 
 
@@ -112,17 +131,28 @@ def _managed_ctx(obj: Any) -> AbstractContextManager[Any]:
     return nullcontext(obj)
 
 
+def _default_email_client_factory(email_config: EmailConfig) -> EmailProvider:
+    user, password = load_email_credentials()
+    return IMAPEmailClient(
+        host=email_config.imap_host,
+        port=email_config.imap_port,
+        user=user,
+        password=password,
+    )
+
+
 def create_app(
     *,
     rebase_factory: Callable[[], Any] | None = None,
     llm_factory: Callable[[], LLMClient] | None = None,
+    email_client_factory: Callable[[EmailConfig], EmailProvider] | None = None,
 ) -> typer.Typer:
     """Cria a aplicação Typer com injeção explícita de dependências (sem estado global)."""
     cli_app = typer.Typer(
         name="ff-jobs",
         help=(
-            "Serviço CLI local para coleta de vagas no Rebase Jobs e geração determinística "
-            "e fail-closed de currículos em LaTeX/PDF."
+            "Serviço CLI local para coleta de vagas no Rebase Jobs, geração determinística "
+            "e fail-closed de currículos em LaTeX/PDF e rastreamento de candidaturas por e-mail."
         ),
         no_args_is_help=True,
         add_completion=False,
@@ -132,6 +162,7 @@ def create_app(
 
     resolved_rebase_factory = rebase_factory or (lambda: RebaseClient())
     resolved_llm_factory = llm_factory or (lambda: create_llm_client_from_env())
+    resolved_email_factory = email_client_factory or _default_email_client_factory
 
     @cli_app.callback()
     def main(
@@ -697,6 +728,478 @@ def create_app(
             "[dim]Dica: para listar modelos locais/cloud no Ollama, "
             "execute 'ff-jobs models --provider ollama'.[/dim]"
         )
+
+    def _resolve_optional_email_llm(
+        *,
+        provider: str | None,
+        model: str | None,
+        llm_base_url: str | None,
+    ) -> LLMClient | None:
+        if llm_factory is not None:
+            return resolved_llm_factory()
+        explicit = any(
+            val is not None and val.strip() for val in (provider, model, llm_base_url)
+        )
+        try:
+            return create_llm_client_from_env(
+                provider_override=provider,
+                model_override=model,
+                base_url_override=llm_base_url,
+            )
+        except LLMConfigurationError:
+            if explicit:
+                raise
+            return None
+
+    @cli_app.command("inbox-sync")
+    def cmd_inbox_sync(
+        since_days: Annotated[
+            int | None,
+            typer.Option(
+                "--since-days",
+                min=1,
+                help="Janela de busca em dias (fallback quando não há cursor salvo).",
+            ),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            typer.Option(
+                "--limit",
+                min=1,
+                help="Quantidade máxima de mensagens lidas por pasta nesta execução.",
+            ),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run",
+                help="Simula leitura e classificação sem persistir nada no SQLite ou Rebase.",
+            ),
+        ] = False,
+        sync_rebase: Annotated[
+            bool,
+            typer.Option(
+                "--sync-rebase",
+                help=(
+                    "Sincroniza etapas reconciliadas (needs_review=0) no Rebase Jobs "
+                    "(PUT /api/v1/eu/vagas/{slug})."
+                ),
+            ),
+        ] = False,
+        provider: Annotated[
+            str | None,
+            typer.Option(
+                "--provider",
+                help="Provedor LLM para Tier 2 ('gemini', 'claude', 'openai' ou 'ollama').",
+            ),
+        ] = None,
+        model: Annotated[
+            str | None,
+            typer.Option(
+                "--model",
+                help="Modelo LLM para Tier 2 (ex.: 'qwen3:14b', 'sonnet', 'neon').",
+            ),
+        ] = None,
+        llm_base_url: Annotated[
+            str | None,
+            typer.Option(
+                "--llm-base-url",
+                help="URL base do servidor LLM/Ollama local ou cloud privada.",
+            ),
+        ] = None,
+        email_config: Annotated[
+            Path | None,
+            typer.Option(
+                "--email-config",
+                envvar="FF_JOBS_EMAIL_CONFIG",
+                help="Caminho para config/email.yaml.",
+            ),
+        ] = None,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Sincroniza e-mails via IMAP read-only, classifica (Tier 1/2) e projeta etapas."""
+        try:
+            cfg = load_email_config(
+                email_config if email_config is not None else DEFAULT_EMAIL_CONFIG_PATH,
+                cli_overrides={"default_since_days": since_days},
+                require_file=email_config is not None,
+            )
+            repository = JobRepository(db_path)
+            llm_instance = _resolve_optional_email_llm(
+                provider=provider,
+                model=model,
+                llm_base_url=llm_base_url,
+            )
+
+            rebase_ctx: AbstractContextManager[Any] = (
+                _managed_ctx(resolved_rebase_factory())
+                if sync_rebase
+                else nullcontext(None)
+            )
+            llm_ctx: AbstractContextManager[Any] = (
+                _managed_ctx(llm_instance) if llm_instance is not None else nullcontext(None)
+            )
+
+            with (
+                _managed_ctx(resolved_email_factory(cfg)) as email_provider,
+                llm_ctx as active_llm,
+                rebase_ctx as active_rebase,
+            ):
+                external_jobs: list[dict[str, Any]] = []
+                if sync_rebase and active_rebase is not None:
+                    external_jobs = active_rebase.get_external_jobs()
+
+                report = sync_inbox(
+                    repository,
+                    email_provider,
+                    cfg,
+                    llm_client=active_llm,
+                    since_days=since_days,
+                    limit=limit,
+                    dry_run=dry_run,
+                    sync_rebase=sync_rebase,
+                    rebase_client=active_rebase,
+                    external_jobs=external_jobs,
+                )
+        except (
+            FileNotFoundError,
+            ValueError,
+            EmailClientError,
+            LLMError,
+            RebaseError,
+            FFJobsDBError,
+        ) as exc:
+            err_console.print(f"[bold red]Erro em inbox-sync:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        mode_label = "DRY-RUN (sem escrita)" if report.dry_run else "sincronização concluída"
+        console.print(
+            f"[bold green]Inbox sync ({mode_label}):[/bold green] "
+            f"{report.messages_fetched} lidos, {report.messages_inserted} novos, "
+            f"{report.messages_duplicate} duplicados | "
+            f"Tier 1: {report.classified_deterministic}, Tier 2 (LLM): {report.classified_llm}, "
+            f"needs_review: {report.needs_review_count}, "
+            f"etapas projetadas: {report.stages_projected}"
+            + (
+                f", Rebase sincronizados: {report.rebase_synced_jobs}"
+                if sync_rebase
+                else ""
+            )
+        )
+
+        if report.preview_events:
+            table = Table(title=f"Eventos Processados ({len(report.preview_events)})")
+            table.add_column("Categoria", style="cyan")
+            table.add_column("Origem")
+            table.add_column("Empresa")
+            table.add_column("Job Slug")
+            table.add_column("Conf.", justify="right")
+            table.add_column("Review")
+            table.add_column("Assunto")
+
+            for ev in report.preview_events:
+                table.add_row(
+                    str(ev["category"]),
+                    str(ev["classifier_source"]),
+                    str(ev["company"] or "-"),
+                    str(ev["job_slug"] or "-"),
+                    f"{float(ev['confidence']):.2f}",
+                    "[yellow]SIM[/yellow]" if ev["needs_review"] else "não",
+                    str(ev["subject"])[:60],
+                )
+            console.print(table)
+
+    @cli_app.command("inbox-replay")
+    def cmd_inbox_replay(
+        reclassify: Annotated[
+            bool,
+            typer.Option(
+                "--reclassify",
+                help="Reclassifica todos os envelopes imutáveis em email_messages.",
+            ),
+        ] = False,
+        version_suffix: Annotated[
+            str | None,
+            typer.Option(
+                "--version-suffix",
+                help="Sufixo opcional para versionar novas classificações em --reclassify.",
+            ),
+        ] = None,
+        provider: Annotated[
+            str | None,
+            typer.Option("--provider", help="Provedor LLM opcional para --reclassify."),
+        ] = None,
+        model: Annotated[
+            str | None,
+            typer.Option("--model", help="Modelo LLM opcional para --reclassify."),
+        ] = None,
+        llm_base_url: Annotated[
+            str | None,
+            typer.Option("--llm-base-url", help="URL base LLM/Ollama para --reclassify."),
+        ] = None,
+        email_config: Annotated[
+            Path | None,
+            typer.Option("--email-config", envvar="FF_JOBS_EMAIL_CONFIG"),
+        ] = None,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Recalcula deterministicamente reconciliações e projeções `jobs.stage` do Event Store."""
+        try:
+            cfg = load_email_config(
+                email_config if email_config is not None else DEFAULT_EMAIL_CONFIG_PATH,
+                require_file=email_config is not None,
+            )
+            repository = JobRepository(db_path)
+            llm_instance = (
+                _resolve_optional_email_llm(
+                    provider=provider,
+                    model=model,
+                    llm_base_url=llm_base_url,
+                )
+                if reclassify
+                else None
+            )
+            llm_ctx: AbstractContextManager[Any] = (
+                _managed_ctx(llm_instance) if llm_instance is not None else nullcontext(None)
+            )
+            with llm_ctx as active_llm:
+                report = inbox_replay(
+                    repository,
+                    cfg,
+                    llm_client=active_llm,
+                    reclassify=reclassify,
+                    version_suffix=version_suffix,
+                )
+        except (FileNotFoundError, ValueError, LLMError, FFJobsDBError) as exc:
+            err_console.print(f"[bold red]Erro em inbox-replay:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        console.print(
+            f"[bold green]Replay concluído:[/bold green] "
+            f"{report.messages_processed} mensagens, "
+            f"{report.reclassified_count} reclassificadas, "
+            f"{report.reconciled_count} vínculos atualizados, "
+            f"{report.jobs_projected} vagas projetadas | "
+            f"state_sha256={report.state_sha256[:16]}"
+        )
+
+    @cli_app.command("stats")
+    def cmd_stats(
+        export_path: Annotated[
+            Path | None,
+            typer.Option(
+                "--export",
+                help="Exporta relatório em Markdown ou JSON (ex.: output/tracker.md).",
+            ),
+        ] = None,
+        as_json: Annotated[
+            bool,
+            typer.Option(
+                "--json",
+                help="Emite `FunnelMetrics` em JSON puro na saída padrão.",
+            ),
+        ] = False,
+        ghosted_days: Annotated[
+            int,
+            typer.Option(
+                "--ghosted-days",
+                min=1,
+                help="Dias sem resposta para classificar candidatura como ghosted (padrão: 30).",
+            ),
+        ] = 30,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Exibe métricas do funil por candidatura destacando o Contador de Rejeições."""
+        try:
+            repository = JobRepository(db_path)
+            metrics = compute_funnel_metrics(repository, ghosted_after_days=ghosted_days)
+            if export_path is not None:
+                export_funnel_metrics(metrics, export_path, as_json=as_json)
+        except (ValueError, FFJobsDBError) as exc:
+            err_console.print(f"[bold red]Erro em stats:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(format_funnel_metrics_json(metrics), nl=False)
+            return
+
+        console.print(
+            f"[bold red]Contador de Rejeições:[/bold red] "
+            f"[bold]{metrics.rejection_count}[/bold] "
+            f"({metrics.rejection_rate * 100:.1f}% de {metrics.total_applications} candidaturas)"
+        )
+
+        summary = Table(title="Funil de Candidaturas (agregado por application_key)")
+        summary.add_column("Métrica", style="cyan")
+        summary.add_column("Valor", justify="right")
+        summary.add_column("Taxa", justify="right")
+
+        summary.add_row("Candidaturas distintas", str(metrics.total_applications), "100.0%")
+        summary.add_row(
+            "Respostas",
+            str(metrics.total_responses),
+            f"{metrics.response_rate * 100:.1f}%",
+        )
+        summary.add_row("Testes / Avaliações", str(metrics.total_assessments), "-")
+        summary.add_row(
+            "Entrevistas",
+            str(metrics.total_interviews),
+            f"{metrics.interview_rate * 100:.1f}%",
+        )
+        summary.add_row(
+            "Ofertas",
+            str(metrics.total_offers),
+            f"{metrics.offer_rate * 100:.1f}%",
+        )
+        summary.add_row(
+            "[bold red]Rejeições[/bold red]",
+            f"[bold red]{metrics.rejection_count}[/bold red]",
+            f"[bold red]{metrics.rejection_rate * 100:.1f}%[/bold red]",
+        )
+        summary.add_row(f"Ghosted (> {ghosted_days}d)", str(metrics.ghosted_count), "-")
+        summary.add_row("Aguardando revisão", str(metrics.needs_review_count), "-")
+        summary.add_row(
+            "Mediana até 1ª resposta",
+            (
+                f"{metrics.median_days_to_response:.2f} d"
+                if metrics.median_days_to_response is not None
+                else "N/A"
+            ),
+            "-",
+        )
+        summary.add_row(
+            "Mediana até rejeição",
+            (
+                f"{metrics.median_days_to_rejection:.2f} d"
+                if metrics.median_days_to_rejection is not None
+                else "N/A"
+            ),
+            "-",
+        )
+        console.print(summary)
+
+        if metrics.by_company:
+            comp_table = Table(title="Quebra por Empresa")
+            comp_table.add_column("Empresa", style="cyan")
+            comp_table.add_column("Cand.", justify="right")
+            comp_table.add_column("Resp.", justify="right")
+            comp_table.add_column("Entrev.", justify="right")
+            comp_table.add_column("Ofertas", justify="right")
+            comp_table.add_column("Rejeições", justify="right", style="red")
+            comp_table.add_column("Ghosted", justify="right")
+
+            for row in metrics.by_company:
+                comp_table.add_row(
+                    row.company,
+                    str(row.applications),
+                    str(row.responses),
+                    str(row.interviews),
+                    str(row.offers),
+                    str(row.rejections),
+                    str(row.ghosted),
+                )
+            console.print(comp_table)
+
+        if export_path is not None:
+            console.print(f"[green]Relatório exportado em:[/green] {export_path}")
+
+    @cli_app.command("events")
+    def cmd_events(
+        category: Annotated[
+            str | None,
+            typer.Option(
+                "--category",
+                help="Filtra por EmailCategory (ex.: REJECTION, INTERVIEW, OFFER).",
+            ),
+        ] = None,
+        company: Annotated[
+            str | None,
+            typer.Option("--company", help="Filtra por substring do nome da empresa."),
+        ] = None,
+        unmatched: Annotated[
+            bool,
+            typer.Option(
+                "--unmatched",
+                help="Exibe apenas eventos sem vínculo com vaga local (`job_slug IS NULL`).",
+            ),
+        ] = False,
+        needs_review: Annotated[
+            bool,
+            typer.Option(
+                "--needs-review",
+                help="Exibe apenas eventos marcados com `needs_review = 1`.",
+            ),
+        ] = False,
+        limit: Annotated[
+            int,
+            typer.Option("--limit", min=1, help="Limite máximo de eventos exibidos (padrão: 30)."),
+        ] = 30,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Lista eventos classificados do Event Store com filtros combináveis."""
+        parsed_category: EmailCategory | None = None
+        if category is not None and category.strip():
+            try:
+                parsed_category = EmailCategory(category.strip().upper())
+            except ValueError as exc:
+                valid = ", ".join(c.value for c in EmailCategory)
+                err_console.print(
+                    f"[bold red]Categoria inválida:[/bold red] {category!r} "
+                    f"(válidas: {valid})."
+                )
+                raise typer.Exit(code=1) from exc
+
+        try:
+            repository = JobRepository(db_path)
+            events_list = repository.list_email_classifications(
+                category=parsed_category,
+                company=company,
+                unmatched_only=unmatched,
+                needs_review_only=needs_review,
+                latest_only=True,
+                limit=limit,
+            )
+            messages_map = {m.message_id: m for m in repository.list_email_messages()}
+        except (ValueError, FFJobsDBError) as exc:
+            err_console.print(f"[bold red]Erro em events:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        table = Table(title=f"Eventos de Recrutamento ({len(events_list)})")
+        table.add_column("Data", no_wrap=True)
+        table.add_column("Categoria", style="cyan", no_wrap=True)
+        table.add_column("Empresa")
+        table.add_column("Job Slug")
+        table.add_column("App Key")
+        table.add_column("Conf.", justify="right", no_wrap=True)
+        table.add_column("Review", no_wrap=True)
+        table.add_column("Evidência")
+
+        for item in events_list:
+            msg = messages_map.get(item.message_id)
+            date_str = (msg.received_at if msg is not None else item.created_at)[:10]
+            table.add_row(
+                date_str,
+                item.category.value,
+                item.company or "-",
+                item.job_slug or "-",
+                item.application_key or "-",
+                f"{item.confidence:.2f}",
+                "[yellow]SIM[/yellow]" if item.needs_review else "não",
+                (item.evidence_quote or "-")[:50],
+            )
+        console.print(table)
 
     return cli_app
 
