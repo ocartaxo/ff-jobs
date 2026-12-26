@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,14 @@ from ff_jobs.db import (
     JobRepository,
     JobStatus,
 )
-from ff_jobs.schemas import SalaryInfo
+from ff_jobs.schemas import (
+    DismissReasonCode,
+    DismissSource,
+    EvidenceGraph,
+    EvidenceItem,
+    JobSpec,
+    SalaryInfo,
+)
 from ff_jobs.verify import VerificationReport
 
 
@@ -529,3 +537,254 @@ def test_legacy_db_migration_persists_orthogonal_salary_columns(tmp_path: Path) 
     with pytest.raises(sqlite3.IntegrityError):
         with repo.transaction() as conn:
             conn.execute("UPDATE jobs SET salary_source = 'bogus' WHERE slug = 'old-job'")
+
+
+def test_structured_dismiss_audit_migration_on_snapshot_and_checks(tmp_path: Path) -> None:
+    db_file = tmp_path / "snapshot_post_cycle1.db"
+    raw_conn = sqlite3.connect(db_file)
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE jobs (
+                slug TEXT PRIMARY KEY CHECK (length(trim(slug)) > 0),
+                company TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                apply_url TEXT NOT NULL DEFAULT '',
+                rebase_url TEXT NOT NULL DEFAULT '',
+                salary TEXT,
+                hiring_models TEXT NOT NULL DEFAULT '[]',
+                published_at TEXT,
+                raw_payload TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'NEW'
+                    CHECK (status IN ('NEW', 'READY_TO_APPLY', 'APPLIED')),
+                match_score REAL,
+                cv_tex_path TEXT,
+                cv_pdf_path TEXT,
+                cv_sha256 TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                last_error TEXT,
+                dismissed INTEGER NOT NULL DEFAULT 0 CHECK (dismissed IN (0, 1)),
+                created_at TEXT NOT NULL,
+                cv_generated_at TEXT,
+                applied_at TEXT,
+                updated_at TEXT NOT NULL,
+                stage TEXT,
+                stage_updated_at TEXT,
+                llm_provider TEXT,
+                extract_requested_model TEXT,
+                extract_actual_model TEXT,
+                synth_requested_model TEXT,
+                synth_actual_model TEXT,
+                salary_source TEXT
+                    CHECK (salary_source IS NULL OR salary_source IN ('announced', 'estimated')),
+                salary_country TEXT,
+                salary_currency TEXT,
+                salary_monthly_min REAL,
+                salary_monthly_max REAL,
+                salary_confidence REAL,
+                salary_rationale TEXT
+            );
+            INSERT INTO jobs (
+                slug, company, title, apply_url, status, match_score,
+                dismissed, last_error, created_at, updated_at,
+                llm_provider, extract_actual_model, salary_source, salary_currency
+            ) VALUES (
+                'legacy-dismissed-job', 'LegacyCo', 'Sr Engineer',
+                'https://legacy.test/dismissed', 'NEW', 0.50,
+                1, 'Cobertura de must_haves insuficiente: 0.50 < 0.60 (missing: Go)',
+                '2026-12-20T10:00:00+00:00', '2026-12-20T10:05:00+00:00',
+                'gemini', 'gemini-4-carbon', 'announced', 'USD'
+            );
+            """
+        )
+    finally:
+        raw_conn.close()
+
+    # Leitura pré-migração tolera ausência das 4 colunas de auditoria
+    ro_repo = JobRepository(db_file, auto_migrate=False)
+    pre_mig = ro_repo.get_job("legacy-dismissed-job")
+    assert pre_mig is not None
+    assert pre_mig.dismissed is True
+    assert pre_mig.dismiss_source is None
+    assert pre_mig.dismiss_reason_code is None
+    assert pre_mig.cutoff_details_json is None
+    assert pre_mig.job_spec_json is None
+
+    # Migração idempotente (2x)
+    repo = JobRepository(db_file, clock=StepClock())
+    repo.migrate()
+
+    with repo.transaction() as conn:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info('jobs');").fetchall()}
+        assert {
+            "dismiss_source",
+            "dismiss_reason_code",
+            "cutoff_details_json",
+            "job_spec_json",
+        } <= cols
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list('jobs');").fetchall()}
+        assert "idx_jobs_dismiss_source" in indexes
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE jobs SET status = 'INVALID' WHERE slug = 'legacy-dismissed-job'"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE jobs SET dismiss_source = 'bogus' WHERE slug = 'legacy-dismissed-job'"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE jobs SET dismiss_reason_code = 'bogus' WHERE slug = 'legacy-dismissed-job'"
+            )
+
+        # Tolerância a rollback com coluna futura desconhecida
+        conn.execute("ALTER TABLE jobs ADD COLUMN future_audit_col TEXT DEFAULT 'v99'")
+
+    legacy = repo.get_job("legacy-dismissed-job")
+    assert legacy is not None
+    assert legacy.dismissed is True
+    assert legacy.last_error is not None
+    assert "0.50 < 0.60" in legacy.last_error
+    assert legacy.dismiss_source is None
+    assert legacy.dismiss_reason_code is None
+    assert legacy.cutoff_details_json is None
+    assert legacy.job_spec_json is None
+    assert legacy.llm_provider == "gemini"
+    assert legacy.salary_currency == "USD"
+
+
+def test_real_jobs_db_snapshot_migration_if_present(tmp_path: Path) -> None:
+    real_db = Path(__file__).resolve().parents[1] / "data" / "jobs.db"
+    if not real_db.is_file():
+        pytest.skip("data/jobs.db ausente no ambiente")
+
+    snapshot = tmp_path / "real_jobs_snapshot.db"
+    shutil.copy2(real_db, snapshot)
+
+    with sqlite3.connect(snapshot) as conn:
+        pre_total = int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+        pre_dismissed = int(
+            conn.execute("SELECT COUNT(*) FROM jobs WHERE dismissed = 1").fetchone()[0]
+        )
+
+    repo = JobRepository(snapshot, clock=StepClock())
+    repo.migrate()
+
+    with repo.transaction() as conn:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        post_total = int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+        post_dismissed = int(
+            conn.execute("SELECT COUNT(*) FROM jobs WHERE dismissed = 1").fetchone()[0]
+        )
+        assert post_total == pre_total
+        assert post_dismissed == pre_dismissed
+
+    dismissed_jobs = [j for j in repo.list_jobs() if j.dismissed]
+    assert len(dismissed_jobs) == pre_dismissed
+    for dj in dismissed_jobs:
+        assert dj.dismiss_source is None
+        assert dj.cutoff_details_json is None
+
+
+def test_build_exhausted_marks_source_and_reason_without_setting_dismissed(
+    repo: JobRepository,
+) -> None:
+    repo.upsert_new_job("exhausted-job", "Acme", "Backend", "https://acme.test/ex")
+    spec = JobSpec(must_haves=["Python"], detected_language="pt")
+    graph = EvidenceGraph(
+        items=[
+            EvidenceItem(
+                id="code:repo:python",
+                term="Python",
+                source_type="code_authored",
+                pointer="commit:abc|file:app.py",
+                repo="repo",
+                verified_import=True,
+            )
+        ]
+    )
+    details = spec.evaluate_cutoff(graph, min_must_have_score=0.60).to_cutoff_details()
+
+    f1 = repo.record_build_failure(
+        "exhausted-job", "falha 1", cutoff_details=details, job_spec=spec
+    )
+    assert f1.attempts == 1
+    assert f1.dismiss_source is None
+    assert f1.dismiss_reason_code is None
+    assert f1.dismissed is False
+
+    f2 = repo.record_build_failure("exhausted-job", "falha 2")
+    assert f2.attempts == 2
+    assert f2.dismiss_source is None
+    assert f2.dismiss_reason_code is None
+
+    f3 = repo.record_build_failure("exhausted-job", "falha 3")
+    assert f3.attempts == 3
+    assert f3.status == JobStatus.NEW
+    assert f3.dismissed is False
+    assert f3.dismiss_source == DismissSource.BUILD_EXHAUSTED.value
+    assert f3.dismiss_reason_code == DismissReasonCode.BUILD_FAILED.value
+    assert f3.parse_cutoff_details() == details
+    assert f3.parse_job_spec() == spec
+
+
+def test_cutoff_decision_precedence_and_details_roundtrip() -> None:
+    graph = EvidenceGraph(
+        items=[
+            EvidenceItem(
+                id="code:repo:python",
+                term="Python",
+                source_type="code_authored",
+                pointer="commit:abc|file:app.py",
+                repo="repo",
+                verified_import=True,
+            )
+        ]
+    )
+
+    # 1. hard_blocker vence hard_exclusion e low_coverage
+    spec_all = JobSpec(
+        hard_blockers=["Visto obrigatório"],
+        must_haves=["Python", "Go", "Rust"],
+        detected_language="pt",
+    )
+    dec_all = spec_all.evaluate_cutoff(
+        graph,
+        min_must_have_score=0.60,
+        hard_exclusions=["salesforce"],
+        job_text="Usamos Salesforce em produção.",
+    )
+    assert dec_all.approved is False
+    assert dec_all.reason_code == DismissReasonCode.HARD_BLOCKER
+    assert dec_all.triggered_hard_blockers == ["Visto obrigatório"]
+    assert dec_all.triggered_hard_exclusions == ["salesforce"]
+    assert dec_all.min_must_have_score == pytest.approx(0.60)
+    details = dec_all.to_cutoff_details()
+    assert details.reason_code == DismissReasonCode.HARD_BLOCKER
+    assert details.matched_must_haves == ["Python"]
+    assert details.missing_must_haves == ["Go", "Rust"]
+
+    # 2. hard_exclusion vence low_coverage
+    spec_exc = JobSpec(must_haves=["Python", "Go"], detected_language="pt")
+    dec_exc = spec_exc.evaluate_cutoff(
+        graph,
+        min_must_have_score=0.60,
+        hard_exclusions=["snowflake"],
+        job_text="Data warehouse em Snowflake.",
+    )
+    assert dec_exc.approved is False
+    assert dec_exc.reason_code == DismissReasonCode.HARD_EXCLUSION
+    assert dec_exc.triggered_hard_exclusions == ["snowflake"]
+
+    # 3. Apenas low_coverage
+    dec_low = spec_exc.evaluate_cutoff(graph, min_must_have_score=0.60)
+    assert dec_low.approved is False
+    assert dec_low.reason_code == DismissReasonCode.LOW_COVERAGE
+
+    # 4. Aprovada
+    spec_ok = JobSpec(must_haves=["Python"], detected_language="pt")
+    dec_ok = spec_ok.evaluate_cutoff(graph, min_must_have_score=0.60)
+    assert dec_ok.approved is True
+    assert dec_ok.reason_code is None

@@ -472,6 +472,8 @@ template_path: "{TEMPLATE_PATH.as_posix()}"
     assert res_dismiss.exit_code == 0, res_dismiss.output
     dismissed_rec = repository.get_job("manual-dismiss-role")
     assert dismissed_rec is not None and dismissed_rec.dismissed is True
+    assert dismissed_rec.dismiss_source == "manual"
+    assert dismissed_rec.dismiss_reason_code == "manual"
     assert ("/api/v1/eu/ocultas/manual-dismiss-role", None) in put_requests
 
     # 3. ff-jobs index
@@ -487,6 +489,15 @@ template_path: "{TEMPLATE_PATH.as_posix()}"
     assert blocked_rec is not None
     assert blocked_rec.dismissed is True
     assert blocked_rec.status == JobStatus.NEW
+    assert blocked_rec.dismiss_source == "cutoff"
+    assert blocked_rec.dismiss_reason_code == "hard_blocker"
+    blocked_spec = blocked_rec.parse_job_spec()
+    blocked_details = blocked_rec.parse_cutoff_details()
+    assert blocked_spec is not None
+    assert blocked_details is not None
+    assert blocked_details.approved is False
+    assert blocked_details.reason_code == "hard_blocker"
+    assert blocked_details.triggered_hard_blockers
     # Hard-Blocker Gate nunca chama synthesize_cv para vagas bloqueadas
     assert all(call_slug != "blocked-visa-role" for call_slug, _ in fake_llm.synthesize_calls)
 
@@ -494,6 +505,9 @@ template_path: "{TEMPLATE_PATH.as_posix()}"
     assert ready_rec is not None
     assert ready_rec.status == JobStatus.READY_TO_APPLY
     assert ready_rec.cv_sha256 is not None and len(ready_rec.cv_sha256) == 64
+    assert ready_rec.parse_job_spec() is not None
+    ready_details = ready_rec.parse_cutoff_details()
+    assert ready_details is not None and ready_details.approved is True
 
     # Verifica todos os 6 artefatos obrigatórios em output/<slug>/
     slug_dir = output_dir / "senior-python-payments"
@@ -605,6 +619,100 @@ def test_build_records_failure_after_3_failed_cycles_and_preserves_logs(
     assert "code:inexistente:id" in failed_rec.last_error
     assert (output_dir / "failing-cv-job" / "build_failure.log").is_file()
     assert len(always_bad_llm.synthesize_calls) == 3
+
+
+def test_cli_fetch_marks_remote_closed_without_touching_manual_or_applied(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "jobs.db"
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("target_stack: []\nmin_must_have_score: 0.60\n", encoding="utf-8")
+
+    repo = JobRepository(db_file)
+    repo.upsert_new_job("new-will-close", "Acme", "Backend", "https://acme.test/1")
+    repo.upsert_new_job("manual-stays-manual", "Beta", "Backend", "https://beta.test/2")
+    repo.mark_dismissed(
+        "manual-stays-manual",
+        reason="Sem interesse",
+        dismiss_source="manual",
+        dismiss_reason_code="manual",
+    )
+    repo.upsert_new_job("applied-stays-applied", "Gamma", "Backend", "https://gamma.test/3")
+    repo.mark_applied("applied-stays-applied", allow_from_new=True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/eu/vagas":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "slug": "new-will-close",
+                            "etapa": "encerrada",
+                            "oculta": False,
+                            "fechada": True,
+                            "vaga": {"slug": "new-will-close"},
+                        },
+                        {
+                            "slug": "manual-stays-manual",
+                            "etapa": "encerrada",
+                            "oculta": True,
+                            "fechada": True,
+                            "vaga": {"slug": "manual-stays-manual"},
+                        },
+                        {
+                            "slug": "applied-stays-applied",
+                            "etapa": "encerrada",
+                            "oculta": True,
+                            "fechada": True,
+                            "vaga": {"slug": "applied-stays-applied"},
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/agent/jobs":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [],
+                    "meta": {"pagina": 1, "paginas": 1, "por_pagina": 20, "total": 0},
+                },
+            )
+        raise AssertionError(f"Rota inesperada: {request.url.path}")
+
+    cli_app = create_app(
+        rebase_factory=lambda: RebaseClient(
+            api_token="rbj_test",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    res = CliRunner().invoke(
+        cli_app,
+        ["fetch", "--max-pages", "1"],
+        env={
+            "FF_JOBS_DB_PATH": str(db_file),
+            "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+        },
+    )
+    assert res.exit_code == 0, res.output
+
+    closed = repo.get_job("new-will-close")
+    assert closed is not None
+    assert closed.dismissed is True
+    assert closed.dismiss_source == "remote"
+    assert closed.dismiss_reason_code == "remote_closed"
+
+    manual = repo.get_job("manual-stays-manual")
+    assert manual is not None
+    assert manual.dismissed is True
+    assert manual.dismiss_source == "manual"
+    assert manual.dismiss_reason_code == "manual"
+
+    applied = repo.get_job("applied-stays-applied")
+    assert applied is not None
+    assert applied.status == JobStatus.APPLIED
+    assert applied.dismissed is False
+    assert applied.dismiss_source is None
 
 
 def test_structured_http_llm_client_openai_and_gemini_transports() -> None:

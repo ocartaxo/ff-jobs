@@ -351,6 +351,41 @@ class SalaryInfo(StrictSchema):
         return self
 
 
+class DismissSource(StrEnum):
+    """Origem canônica de um descarte ou esgotamento de build em `jobs.dismiss_source`."""
+
+    CUTOFF = "cutoff"
+    MANUAL = "manual"
+    REMOTE = "remote"
+    BUILD_EXHAUSTED = "build_exhausted"
+
+
+class DismissReasonCode(StrEnum):
+    """Código estruturado do motivo de descarte em `jobs.dismiss_reason_code`."""
+
+    HARD_BLOCKER = "hard_blocker"
+    HARD_EXCLUSION = "hard_exclusion"
+    LOW_COVERAGE = "low_coverage"
+    BUILD_FAILED = "build_failed"
+    MANUAL = "manual"
+    REMOTE_CLOSED = "remote_closed"
+
+
+class CutoffDetails(StrictSchema):
+    """Snapshot auditável da avaliação do Hard-Blocker Gate (`jobs.cutoff_details_json`)."""
+
+    approved: StrictBool
+    reason_code: DismissReasonCode | None = None
+    must_have_coverage: float = Field(ge=0.0, le=1.0)
+    weighted_score: float = Field(ge=0.0, le=1.0)
+    min_must_have_score: float = Field(ge=0.0, le=1.0)
+    matched_must_haves: list[str] = Field(default_factory=list)
+    missing_must_haves: list[str] = Field(default_factory=list)
+    triggered_hard_blockers: list[str] = Field(default_factory=list)
+    triggered_hard_exclusions: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+
+
 class CutoffDecision(StrictSchema):
     """Decisão determinística do Hard-Blocker Gate sobre uma vaga."""
 
@@ -360,6 +395,25 @@ class CutoffDecision(StrictSchema):
     matched_must_haves: list[str] = Field(default_factory=list)
     missing_must_haves: list[str] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
+    min_must_have_score: float = Field(default=0.60, ge=0.0, le=1.0)
+    triggered_hard_blockers: list[str] = Field(default_factory=list)
+    triggered_hard_exclusions: list[str] = Field(default_factory=list)
+    reason_code: DismissReasonCode | None = None
+
+    def to_cutoff_details(self) -> CutoffDetails:
+        """Converte a decisão para o payload persistido em `jobs.cutoff_details_json`."""
+        return CutoffDetails(
+            approved=self.approved,
+            reason_code=self.reason_code,
+            must_have_coverage=self.must_have_coverage,
+            weighted_score=self.weighted_score,
+            min_must_have_score=self.min_must_have_score,
+            matched_must_haves=list(self.matched_must_haves),
+            missing_must_haves=list(self.missing_must_haves),
+            triggered_hard_blockers=list(self.triggered_hard_blockers),
+            triggered_hard_exclusions=list(self.triggered_hard_exclusions),
+            reasons=list(self.reasons),
+        )
 
 
 class JobSpec(StrictSchema):
@@ -431,14 +485,18 @@ class JobSpec(StrictSchema):
         weighted = self.weighted_match_score(graph)
 
         reasons: list[str] = []
+        triggered_hard_blockers: list[str] = []
         for blocker in self.hard_blockers:
+            triggered_hard_blockers.append(blocker)
             reasons.append(f"Hard blocker: {blocker}")
 
+        triggered_hard_exclusions: list[str] = []
         if job_text and hard_exclusions:
             lowered_text = job_text.lower()
             for exclusion in hard_exclusions:
                 cleaned_exc = exclusion.strip()
                 if cleaned_exc and cleaned_exc.lower() in lowered_text:
+                    triggered_hard_exclusions.append(cleaned_exc)
                     reasons.append(f"Hard exclusion detectada no anúncio: {cleaned_exc}")
 
         if coverage < min_must_have_score:
@@ -453,6 +511,14 @@ class JobSpec(StrictSchema):
                 f"{coverage:.2f} < {min_must_have_score:.2f}{detail_suffix}"
             )
 
+        reason_code: DismissReasonCode | None = None
+        if triggered_hard_blockers:
+            reason_code = DismissReasonCode.HARD_BLOCKER
+        elif triggered_hard_exclusions:
+            reason_code = DismissReasonCode.HARD_EXCLUSION
+        elif coverage < min_must_have_score:
+            reason_code = DismissReasonCode.LOW_COVERAGE
+
         return CutoffDecision(
             approved=len(reasons) == 0,
             must_have_coverage=coverage,
@@ -460,6 +526,10 @@ class JobSpec(StrictSchema):
             matched_must_haves=matched_must,
             missing_must_haves=missing_must,
             reasons=reasons,
+            min_must_have_score=min_must_have_score,
+            triggered_hard_blockers=triggered_hard_blockers,
+            triggered_hard_exclusions=triggered_hard_exclusions,
+            reason_code=reason_code,
         )
 
 

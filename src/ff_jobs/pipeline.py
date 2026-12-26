@@ -24,7 +24,7 @@ from ff_jobs.llm import (
 )
 from ff_jobs.render import enrich_cv_highlights, write_cv_tex
 from ff_jobs.salary import format_salary_info, resolve_job_salary
-from ff_jobs.schemas import CVData, CVProject, EvidenceGraph, SalaryInfo
+from ff_jobs.schemas import CVData, CVProject, DismissSource, EvidenceGraph, SalaryInfo
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
 from ff_jobs.verify import DEFAULT_BASELINE_PATH, verify_cv
 
@@ -251,6 +251,7 @@ def process_new_job(
         hard_exclusions=hard_exclusions,
         job_text=searchable_text,
     )
+    cutoff_details = decision.to_cutoff_details()
 
     # Hard-Blocker Gate: descarta imediatamente sem gastar tokens gerando CV
     if not decision.approved:
@@ -264,6 +265,10 @@ def process_new_job(
             extract_requested_model=extract_meta.requested_model if extract_meta else None,
             extract_actual_model=extract_meta.actual_model if extract_meta else None,
             salary_info=salary_info,
+            dismiss_source=DismissSource.CUTOFF,
+            dismiss_reason_code=cutoff_details.reason_code,
+            cutoff_details=cutoff_details,
+            job_spec=job_spec,
         )
         return JobBuildOutcome(
             slug=job.slug,
@@ -367,6 +372,8 @@ def process_new_job(
                 synth_requested_model=synth_meta.requested_model if synth_meta else None,
                 synth_actual_model=synth_meta.actual_model if synth_meta else None,
                 salary_info=salary_info,
+                cutoff_details=cutoff_details,
+                job_spec=job_spec,
             )
             return JobBuildOutcome(
                 slug=job.slug,
@@ -422,6 +429,8 @@ def process_new_job(
         synth_requested_model=synth_meta.requested_model if synth_meta else None,
         synth_actual_model=synth_meta.actual_model if synth_meta else None,
         salary_info=salary_info,
+        cutoff_details=cutoff_details,
+        job_spec=job_spec,
     )
     return JobBuildOutcome(
         slug=job.slug,
