@@ -62,6 +62,13 @@ from ff_jobs.metrics import (
 )
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
+from ff_jobs.rejected import (
+    DEFAULT_NEAR_MISS_DELTA,
+    DEFAULT_REJECTED_LIMIT,
+    compute_rejected_report,
+    export_rejected_report,
+    format_rejected_report_json,
+)
 from ff_jobs.schemas import DismissReasonCode, DismissSource, EmailCategory, EvidenceGraph
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
 
@@ -1189,6 +1196,209 @@ def create_app(
                     str(row.ghosted),
                 )
             console.print(comp_table)
+
+        if export_path is not None:
+            console.print(f"[green]Relatório exportado em:[/green] {export_path}")
+
+    @cli_app.command("rejected")
+    def cmd_rejected(
+        source: Annotated[
+            str | None,
+            typer.Option(
+                "--source",
+                help="Filtra por dismiss_source (cutoff, manual, remote, build_exhausted).",
+            ),
+        ] = None,
+        reason: Annotated[
+            str | None,
+            typer.Option(
+                "--reason",
+                help=(
+                    "Filtra por dismiss_reason_code (hard_blocker, hard_exclusion, "
+                    "low_coverage, build_failed, manual, remote_closed)."
+                ),
+            ),
+        ] = None,
+        since_days: Annotated[
+            int | None,
+            typer.Option(
+                "--since-days",
+                min=1,
+                help="Considera apenas vagas atualizadas nos últimos N dias.",
+            ),
+        ] = None,
+        near_miss_delta: Annotated[
+            float,
+            typer.Option(
+                "--near-miss-delta",
+                min=0.0,
+                max=1.0,
+                help="Janela abaixo do corte para destacar near-misses (padrão: 0.15).",
+            ),
+        ] = DEFAULT_NEAR_MISS_DELTA,
+        limit: Annotated[
+            int,
+            typer.Option(
+                "--limit",
+                min=1,
+                help="Limite máximo de itens por tabela no relatório (padrão: 20).",
+            ),
+        ] = DEFAULT_REJECTED_LIMIT,
+        export_path: Annotated[
+            Path | None,
+            typer.Option(
+                "--export",
+                help="Exporta relatório em Markdown ou JSON (ex.: output/rejected.md).",
+            ),
+        ] = None,
+        as_json: Annotated[
+            bool,
+            typer.Option(
+                "--json",
+                help="Emite `RejectedReport` em JSON puro na saída padrão.",
+            ),
+        ] = False,
+        evidence_path: Annotated[
+            Path,
+            typer.Option("--evidence-path", envvar="FF_JOBS_EVIDENCE_PATH"),
+        ] = DEFAULT_EVIDENCE_GRAPH_PATH,
+        sources_config: Annotated[
+            Path,
+            typer.Option("--sources-config", envvar="FF_JOBS_SOURCES_CONFIG"),
+        ] = DEFAULT_SOURCES_CONFIG_PATH,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Analisa vagas ignoradas, ranking de `must_haves` ausentes e near-misses."""
+        try:
+            evidence_graph: EvidenceGraph | None = None
+            if evidence_path.is_file():
+                evidence_graph = EvidenceGraph.model_validate_json(
+                    evidence_path.read_text(encoding="utf-8")
+                )
+            sources_repos: list[str] | None = None
+            if sources_config.is_file():
+                sources_repos = list(load_sources_config(sources_config).repos)
+
+            repository = JobRepository(db_path)
+            report = compute_rejected_report(
+                repository,
+                source=source,
+                reason=reason,
+                since_days=since_days,
+                near_miss_delta=near_miss_delta,
+                limit=limit,
+                evidence_graph=evidence_graph,
+                sources_repos=sources_repos,
+            )
+            if export_path is not None:
+                export_rejected_report(report, export_path, as_json=as_json)
+        except (ValueError, FFJobsDBError) as exc:
+            _print_error(err_console, "Erro em rejected", exc)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(format_rejected_report_json(report), nl=False)
+            return
+
+        console.print(
+            f"[bold]Vagas ignoradas:[/bold] {report.total_rejected} | "
+            f"cutoff: {report.cutoff_count} | "
+            f"build_exhausted: {report.build_exhausted_count} | "
+            f"manual: {report.manual_count} | "
+            f"remote: {report.remote_count} | "
+            f"legados: {report.legacy_count}"
+        )
+
+        if report.by_source:
+            src_table = Table(title="Distribuição por Origem (dismiss_source)")
+            src_table.add_column("Origem", style="cyan")
+            src_table.add_column("Qtd", justify="right")
+            src_table.add_column("Participação", justify="right")
+            for bucket in report.by_source:
+                src_table.add_row(bucket.key, str(bucket.count), f"{bucket.share * 100:.1f}%")
+            console.print(src_table)
+
+        if report.by_reason_code:
+            rsn_table = Table(title="Distribuição por Motivo (dismiss_reason_code)")
+            rsn_table.add_column("Motivo", style="cyan")
+            rsn_table.add_column("Qtd", justify="right")
+            rsn_table.add_column("Participação", justify="right")
+            for bucket in report.by_reason_code:
+                rsn_table.add_row(bucket.key, str(bucket.count), f"{bucket.share * 100:.1f}%")
+            console.print(rsn_table)
+
+        if report.missing_must_haves:
+            gap_table = Table(title="Top must_haves Ausentes (low_coverage)")
+            gap_table.add_column("Termo", style="cyan")
+            gap_table.add_column("Qtd", justify="right")
+            gap_table.add_column("Tipo de Gap")
+            gap_table.add_column("Diagnóstico")
+            for stat in report.missing_must_haves:
+                if stat.gap_type == "potential_indexing_or_synonym_gap":
+                    gap_label = "[yellow]indexação/sinônimo[/yellow]"
+                else:
+                    gap_label = "[dim]portfólio[/dim]"
+                gap_table.add_row(
+                    escape_markup(stat.display_term),
+                    str(stat.count),
+                    gap_label,
+                    escape_markup(stat.gap_hint),
+                )
+            console.print(gap_table)
+            console.print(
+                "[dim]Política anti-alucinação: nunca adicione tecnologias não comprovadas ao CV; "
+                "reavalie apenas evidências reais já existentes ou declaradas.[/dim]"
+            )
+
+        if report.near_misses:
+            nm_table = Table(title=f"Near-Misses (delta <= {report.near_miss_delta:.2f})")
+            nm_table.add_column("Slug", style="cyan")
+            nm_table.add_column("Empresa")
+            nm_table.add_column("Cargo")
+            nm_table.add_column("Cobertura/Corte", justify="right", no_wrap=True)
+            nm_table.add_column("Faltantes")
+            nm_table.add_column("Faixa Mensal", style="green")
+            nm_table.add_column("Legado", no_wrap=True)
+            for nm in report.near_misses:
+                nm_table.add_row(
+                    escape_markup(nm.slug),
+                    escape_markup(nm.company),
+                    escape_markup(nm.title),
+                    f"{nm.coverage:.2f} / {nm.min_must_have_score:.2f}",
+                    escape_markup(", ".join(nm.missing_must_haves[:4]) or "-"),
+                    escape_markup(nm.salary_display or "-"),
+                    "sim" if nm.is_legacy else "não",
+                )
+            console.print(nm_table)
+
+        if report.items:
+            items_table = Table(title=f"Vagas Ignoradas ({len(report.items)})")
+            items_table.add_column("Slug", style="cyan")
+            items_table.add_column("Origem", no_wrap=True)
+            items_table.add_column("Motivo", no_wrap=True)
+            items_table.add_column("Cobertura", justify="right", no_wrap=True)
+            items_table.add_column("Tent.", justify="right", no_wrap=True)
+            items_table.add_column("Legado", no_wrap=True)
+            items_table.add_column("Resumo")
+            for item in report.items:
+                cov_str = (
+                    f"{item.must_have_coverage:.2f}"
+                    if item.must_have_coverage is not None
+                    else "-"
+                )
+                items_table.add_row(
+                    escape_markup(item.slug),
+                    escape_markup(item.dismiss_source),
+                    escape_markup(item.dismiss_reason_code),
+                    cov_str,
+                    str(item.attempts),
+                    "sim" if item.is_legacy else "não",
+                    escape_markup(item.reason_summary[:80]),
+                )
+            console.print(items_table)
 
         if export_path is not None:
             console.print(f"[green]Relatório exportado em:[/green] {export_path}")
