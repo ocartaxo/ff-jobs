@@ -23,7 +23,8 @@ from ff_jobs.llm import (
     resolve_llm_call_metadata,
 )
 from ff_jobs.render import write_cv_tex
-from ff_jobs.schemas import CVData, CVProject, EvidenceGraph
+from ff_jobs.salary import format_salary_info, resolve_job_salary
+from ff_jobs.schemas import CVData, CVProject, EvidenceGraph, SalaryInfo
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
 from ff_jobs.verify import DEFAULT_BASELINE_PATH, verify_cv
 
@@ -51,6 +52,11 @@ class JobBuildOutcome:
     extract_actual_model: str | None = None
     synth_requested_model: str | None = None
     synth_actual_model: str | None = None
+    salary_info: SalaryInfo | None = None
+
+    def format_monthly_salary(self) -> str:
+        """Formata a faixa salarial mensal normalizada/estimada para exibição na CLI."""
+        return format_salary_info(self.salary_info)
 
     def format_model_usage(self) -> str:
         """Formata o resumo de modelo requisitado vs. efetivo para exibição no CLI."""
@@ -234,6 +240,11 @@ def process_new_job(
 
     searchable_text = _extract_searchable_job_text(job, job_payload)
     extract_meta = resolve_llm_call_metadata(llm_client, "extract_job_spec")
+    salary_info = resolve_job_salary(
+        job_payload,
+        detected_language=job_spec.detected_language,
+    )
+    job_spec = job_spec.model_copy(update={"salary_info": salary_info})
     decision = job_spec.evaluate_cutoff(
         evidence_graph,
         min_must_have_score=min_must_have_score,
@@ -252,6 +263,7 @@ def process_new_job(
             llm_provider=extract_meta.provider if extract_meta else None,
             extract_requested_model=extract_meta.requested_model if extract_meta else None,
             extract_actual_model=extract_meta.actual_model if extract_meta else None,
+            salary_info=salary_info,
         )
         return JobBuildOutcome(
             slug=job.slug,
@@ -265,6 +277,7 @@ def process_new_job(
             llm_provider=extract_meta.provider if extract_meta else None,
             extract_requested_model=extract_meta.requested_model if extract_meta else None,
             extract_actual_model=extract_meta.actual_model if extract_meta else None,
+            salary_info=salary_info,
         )
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -348,6 +361,7 @@ def process_new_job(
                 extract_actual_model=extract_meta.actual_model if extract_meta else None,
                 synth_requested_model=synth_meta.requested_model if synth_meta else None,
                 synth_actual_model=synth_meta.actual_model if synth_meta else None,
+                salary_info=salary_info,
             )
             return JobBuildOutcome(
                 slug=job.slug,
@@ -364,6 +378,7 @@ def process_new_job(
                 extract_actual_model=extract_meta.actual_model if extract_meta else None,
                 synth_requested_model=synth_meta.requested_model if synth_meta else None,
                 synth_actual_model=synth_meta.actual_model if synth_meta else None,
+                salary_info=salary_info,
             )
 
         gate_errors = [
@@ -401,6 +416,7 @@ def process_new_job(
         extract_actual_model=extract_meta.actual_model if extract_meta else None,
         synth_requested_model=synth_meta.requested_model if synth_meta else None,
         synth_actual_model=synth_meta.actual_model if synth_meta else None,
+        salary_info=salary_info,
     )
     return JobBuildOutcome(
         slug=job.slug,
@@ -416,6 +432,7 @@ def process_new_job(
         extract_actual_model=extract_meta.actual_model if extract_meta else None,
         synth_requested_model=synth_meta.requested_model if synth_meta else None,
         synth_actual_model=synth_meta.actual_model if synth_meta else None,
+        salary_info=salary_info,
     )
 
 

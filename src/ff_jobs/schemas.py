@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import (
     AfterValidator,
@@ -257,6 +257,100 @@ class EvidenceGraph(StrictSchema):
         return bool(self.find_by_term(term, only_code_authored=only_code_authored))
 
 
+SalarySource = Literal["announced", "estimated"]
+SalaryPeriod = Literal["monthly", "yearly", "hourly", "daily"]
+
+ISO_4217_CURRENCIES: Final[frozenset[str]] = frozenset(
+    {
+        "BRL",
+        "USD",
+        "EUR",
+        "GBP",
+        "CAD",
+        "AUD",
+        "CHF",
+        "SEK",
+        "NOK",
+        "DKK",
+        "PLN",
+        "MXN",
+        "ARS",
+        "CLP",
+        "COP",
+        "UYU",
+        "PEN",
+        "JPY",
+        "SGD",
+        "ILS",
+        "INR",
+    }
+)
+
+
+class SalaryInfo(StrictSchema):
+    """Faixa salarial normalizada para valor mensal na moeda ISO-4217 do país da empresa."""
+
+    source: SalarySource
+    country: NonBlankStr
+    currency: NonBlankStr
+    monthly_min: float = Field(gt=0.0)
+    monthly_max: float = Field(gt=0.0)
+    original_period: SalaryPeriod = "monthly"
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: NonBlankStr
+    hiring_model_context: Literal["clt", "pj", "eor"] | None = None
+
+    @field_validator("country")
+    @classmethod
+    def _normalize_country_code(cls, value: str) -> str:
+        upper = value.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2,5}", upper):
+            raise ValueError(f"Código de país/região inválido em SalaryInfo: {value!r}")
+        return upper
+
+    @field_validator("currency")
+    @classmethod
+    def _validate_iso_4217(cls, value: str) -> str:
+        upper = value.strip().upper()
+        if upper not in ISO_4217_CURRENCIES:
+            raise ValueError(
+                f"Moeda fora do catálogo ISO-4217 suportado: {value!r} "
+                f"(esperado ex.: BRL, USD, EUR, GBP, CAD)."
+            )
+        return upper
+
+    @model_validator(mode="after")
+    def _validate_bounds_and_contract_coherence(self) -> SalaryInfo:
+        if self.monthly_min > self.monthly_max:
+            raise ValueError(
+                f"Faixa salarial inválida: monthly_min ({self.monthly_min}) > "
+                f"monthly_max ({self.monthly_max})."
+            )
+        if (
+            self.country == "BR"
+            and self.hiring_model_context == "clt"
+            and self.currency != "BRL"
+        ):
+            raise ValueError(
+                "Incoerência contratual: regime CLT doméstico no Brasil (country='BR') "
+                f"exige moeda 'BRL' (recebido {self.currency!r})."
+            )
+        if (
+            self.currency == "BRL"
+            and self.hiring_model_context == "clt"
+            and self.monthly_max > 150_000.0
+        ):
+            raise ValueError(
+                f"Teto mensal incoerente para CLT em BRL: monthly_max={self.monthly_max:.2f}."
+            )
+        if self.source == "estimated" and self.confidence >= 0.80:
+            raise ValueError(
+                "Estimativas salariais ('estimated') devem manter confidence < 0.80 "
+                f"(recebido {self.confidence:.2f})."
+            )
+        return self
+
+
 class CutoffDecision(StrictSchema):
     """Decisão determinística do Hard-Blocker Gate sobre uma vaga."""
 
@@ -275,6 +369,7 @@ class JobSpec(StrictSchema):
     must_haves: list[NonBlankStr] = Field(default_factory=list)
     nice_to_haves: list[NonBlankStr] = Field(default_factory=list)
     detected_language: Literal["pt", "en"] = "pt"
+    salary_info: SalaryInfo | None = None
 
     @field_validator("detected_language", mode="before")
     @classmethod

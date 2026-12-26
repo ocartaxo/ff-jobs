@@ -117,6 +117,8 @@ def _render_queue_markdown(items: list[ReadyQueueItem]) -> str:
 
     for item in items:
         score_str = f"{item.match_score:.2f}" if item.match_score is not None else "n/a"
+        salary_str = item.format_monthly_salary()
+        salary_segment = f" | Faixa: `{salary_str}`" if salary_str != "-" else ""
         dup_badge = (
             f" ⚠️ **URL DUPLICADA com {', '.join(item.duplicate_slugs)}**"
             if item.duplicate_apply_url
@@ -124,7 +126,7 @@ def _render_queue_markdown(items: list[ReadyQueueItem]) -> str:
         )
         lines.append(
             f"- [ ] **{item.company} — {item.title}** (`{item.slug}`) | "
-            f"Score: `{score_str}` | PDF: `{item.cv_pdf_path}` | "
+            f"Score: `{score_str}`{salary_segment} | PDF: `{item.cv_pdf_path}` | "
             f"[Aplicar]({item.apply_url}){dup_badge}"
         )
     lines.append("")
@@ -480,6 +482,7 @@ def create_app(
         table.add_column("Cargo")
         table.add_column("Resultado", no_wrap=True)
         table.add_column("Score", justify="right", no_wrap=True)
+        table.add_column("Faixa Mensal", style="green")
         table.add_column("Ciclos", justify="right", no_wrap=True)
         table.add_column("Modelo", style="magenta")
         table.add_column("Artefato / Motivo")
@@ -492,11 +495,21 @@ def create_app(
                 item.title,
                 item.outcome,
                 f"{item.match_score:.2f}",
+                item.format_monthly_salary(),
                 str(item.cycles_used),
                 item.format_model_usage(),
                 detail,
             )
         console.print(table)
+
+        for item in outcomes:
+            if item.salary_info is not None:
+                console.print(
+                    f"[dim]Faixa Mensal ({escape_markup(item.slug)}): "
+                    f"{escape_markup(item.format_monthly_salary())} | "
+                    f"conf={item.salary_info.confidence:.2f} | "
+                    f"{escape_markup(item.salary_info.rationale)}[/dim]"
+                )
 
         tracked_outcomes = [item for item in outcomes if item.llm_provider]
         for item in tracked_outcomes:
@@ -555,12 +568,14 @@ def create_app(
         table.add_column("Slug", style="cyan")
         table.add_column("Empresa")
         table.add_column("Cargo")
-        table.add_column("Score", justify="right")
+        table.add_column("Score", justify="right", no_wrap=True)
+        table.add_column("Faixa Mensal", style="green")
         table.add_column("Caminho do PDF")
         table.add_column("Apply URL")
 
         for item in items:
             score_str = f"{item.match_score:.2f}" if item.match_score is not None else "-"
+            sal_str = item.format_monthly_salary()
             url_display = (
                 f"{item.apply_url} [bold yellow](DUPLICADA: "
                 f"{', '.join(item.duplicate_slugs)})[/bold yellow]"
@@ -572,10 +587,19 @@ def create_app(
                 item.company,
                 item.title,
                 score_str,
+                sal_str,
                 item.cv_pdf_path or "",
                 url_display,
             )
         console.print(table)
+
+        for item in items:
+            sal_str = item.format_monthly_salary()
+            if sal_str != "-":
+                console.print(
+                    f"[dim]Fila ({escape_markup(item.slug)}): "
+                    f"{escape_markup(sal_str)}[/dim]"
+                )
 
         if export_path is not None:
             export_path.parent.mkdir(parents=True, exist_ok=True)

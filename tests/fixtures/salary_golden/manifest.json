@@ -1,0 +1,348 @@
+[
+  {
+    "id": "01_usd_yearly_k_rebase_field",
+    "payload": {
+      "slug": "staff-swe-openmined",
+      "title": "Staff Software Engineer",
+      "company": {"name": "OpenMined"},
+      "location": "Colombia; Brazil; Argentina",
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": "US$ 90K – US$ 128K por ano",
+      "description": "Build privacy-preserving distributed systems."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "yearly",
+      "monthly_min": 7500.0,
+      "monthly_max": 10666.67
+    }
+  },
+  {
+    "id": "02_usd_yearly_inherited_k_description",
+    "payload": {
+      "slug": "senior-backend-us",
+      "title": "Senior Backend Engineer",
+      "company": {"name": "CloudScale Inc"},
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "Compensation range for LATAM contractors is $120 - 150k/year depending on seniority."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "yearly",
+      "monthly_min": 10000.0,
+      "monthly_max": 12500.0
+    }
+  },
+  {
+    "id": "03_eur_yearly_de_gmbh",
+    "payload": {
+      "slug": "senior-java-berlin",
+      "title": "Senior Backend Engineer",
+      "company": {"name": "AutoMarket GmbH"},
+      "location": "Brazil",
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "AutoMarket GmbH is headquartered in Berlin, Germany. Salary: €72,000 - €84,000 per annum."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "DE",
+      "currency": "EUR",
+      "original_period": "yearly",
+      "monthly_min": 6000.0,
+      "monthly_max": 7000.0
+    }
+  },
+  {
+    "id": "04_eur_yearly_suffix_pt_format",
+    "payload": {
+      "slug": "eng-lisboa-pt",
+      "title": "Senior Platform Engineer",
+      "company": {"name": "Lusitania Tech"},
+      "location": "Portugal",
+      "hiring_models": ["eor"],
+      "salary": null,
+      "description": "Empresa com sede em Lisboa, Portugal. Faixa anual de 66.000 - 78.000 EUR / year."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "PT",
+      "currency": "EUR",
+      "original_period": "yearly",
+      "monthly_min": 5500.0,
+      "monthly_max": 6500.0
+    }
+  },
+  {
+    "id": "05_gbp_yearly_uk_company",
+    "payload": {
+      "slug": "senior-python-london",
+      "title": "Senior Python Engineer",
+      "company": {"name": "Thames FinTech"},
+      "apply_url": "https://careers.thamesfintech.co.uk/jobs/12",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "We are a British company based in London. Base pay: £72,000 - £90,000 p.a."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "GB",
+      "currency": "GBP",
+      "original_period": "yearly",
+      "monthly_min": 6000.0,
+      "monthly_max": 7500.0
+    }
+  },
+  {
+    "id": "06_cad_yearly_bare_dollar_canada_hq",
+    "payload": {
+      "slug": "senior-data-toronto",
+      "title": "Senior Data Engineer",
+      "company": {"name": "MapleData"},
+      "hiring_models": ["eor"],
+      "salary": null,
+      "description": "MapleData is headquartered in Toronto, Canada. Compensation: $108,000 - $132,000 per year."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "CA",
+      "currency": "CAD",
+      "original_period": "yearly",
+      "monthly_min": 9000.0,
+      "monthly_max": 11000.0
+    }
+  },
+  {
+    "id": "07_brl_monthly_clt_formatted",
+    "payload": {
+      "slug": "eng-software-sp-clt",
+      "title": "Pessoa Engenheira de Software Sênior",
+      "company": {"name": "Pagamentos Brasil S.A."},
+      "location": "São Paulo, SP",
+      "apply_url": "https://pagamentosbr.gupy.io/jobs/99",
+      "hiring_models": ["clt"],
+      "salary": null,
+      "description": "Contratação CLT com benefícios completos. Remuneração de R$ 18.500,00 a R$ 22.000,00 por mês."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "BR",
+      "currency": "BRL",
+      "original_period": "monthly",
+      "monthly_min": 18500.0,
+      "monthly_max": 22000.0
+    }
+  },
+  {
+    "id": "08_brl_monthly_mil_suffix_pj",
+    "payload": {
+      "slug": "arquiteto-kotlin-br-pj",
+      "title": "Engenheiro Backend Sênior",
+      "company": {"name": "Fintech Paulistana LTDA"},
+      "location": "Remoto - Brasil",
+      "apply_url": "https://vagas.fintech.com.br/1",
+      "hiring_models": ["pj"],
+      "salary": "R$ 20 a 26 mil por mês",
+      "description": "Atuação remota no Brasil em microsserviços Kotlin."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "BR",
+      "currency": "BRL",
+      "original_period": "monthly",
+      "monthly_min": 20000.0,
+      "monthly_max": 26000.0
+    }
+  },
+  {
+    "id": "09_usd_monthly_ignoring_stipend_trap",
+    "payload": {
+      "slug": "senior-fullstack-stipend-trap",
+      "title": "Senior Full Stack Engineer (Brazil)",
+      "company": {"name": "HousePro"},
+      "location": "Brazil",
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "Perks include a $500 home office equipment stipend and $60/mo internet reimbursement. Monthly contractor compensation is $6,000 - $7,500 per month."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "monthly",
+      "monthly_min": 6000.0,
+      "monthly_max": 7500.0
+    }
+  },
+  {
+    "id": "10_usd_hourly_single_rate",
+    "payload": {
+      "slug": "swe-bench-hourly",
+      "title": "Senior Python Engineer",
+      "company": {"name": "Anyone AI"},
+      "location": "Brazil; Argentina",
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": "US$ 65 por hora",
+      "description": "Full-time 40h/week remote contract."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "hourly",
+      "monthly_min": 10920.0,
+      "monthly_max": 10920.0
+    }
+  },
+  {
+    "id": "11_usd_hourly_fractional_range",
+    "payload": {
+      "slug": "analytics-eng-hourly-range",
+      "title": "Analytics Engineer",
+      "company": {"name": "TalentShore"},
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "Full-time contractor role paying $23.75–$25/hr."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "hourly",
+      "monthly_min": 3990.0,
+      "monthly_max": 4200.0
+    }
+  },
+  {
+    "id": "12_usd_title_ote_suffix_currency",
+    "payload": {
+      "slug": "senior-qa-ote-60k",
+      "title": "Senior QA Engineer (OTE 60,000/year USD)",
+      "company": {"name": "SparkRock"},
+      "hires_in_brazil": "yes",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "Automated testing with Playwright and TypeScript."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "yearly",
+      "monthly_min": 5000.0,
+      "monthly_max": 5000.0
+    }
+  },
+  {
+    "id": "13_structured_eur_fields",
+    "payload": {
+      "slug": "staff-platform-amsterdam",
+      "title": "Staff Platform Engineer",
+      "company": {"name": "DutchCloud B.V."},
+      "salary": null,
+      "salary_min": 96000,
+      "salary_max": 120000,
+      "salary_currency": "EUR",
+      "salary_interval": "year",
+      "hiring_models": ["pj"],
+      "description": "DutchCloud B.V. is based in Amsterdam, Netherlands."
+    },
+    "expected": {
+      "source": "announced",
+      "country": "NL",
+      "currency": "EUR",
+      "original_period": "yearly",
+      "monthly_min": 8000.0,
+      "monthly_max": 10000.0
+    }
+  },
+  {
+    "id": "14_absent_salary_us_senior_pj_estimated",
+    "payload": {
+      "slug": "senior-backend-no-salary-us",
+      "title": "Senior Backend Engineer (Java)",
+      "company": {"name": "Coderio"},
+      "location": "Argentina; Uruguay; Brazil",
+      "hires_in_brazil": "yes",
+      "seniority": "sênior",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "Join our engineering team building Java and Spring Boot services."
+    },
+    "expected": {
+      "source": "estimated",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "monthly"
+    }
+  },
+  {
+    "id": "15_absent_salary_br_clt_estimated",
+    "payload": {
+      "slug": "dev-pleno-br-clt-sem-salario",
+      "title": "Pessoa Desenvolvedora Backend Pleno",
+      "company": {"name": " Varejo Digital S.A."},
+      "location": "São Paulo, SP",
+      "apply_url": "https://varejodigital.gupy.io/job/123",
+      "seniority": "pleno",
+      "hiring_models": ["clt"],
+      "salary": null,
+      "description": "Buscamos pessoa desenvolvedora Python para atuar em nossa operação no Brasil."
+    },
+    "expected": {
+      "source": "estimated",
+      "country": "BR",
+      "currency": "BRL",
+      "original_period": "monthly"
+    }
+  },
+  {
+    "id": "16_absent_salary_de_gmbh_estimated",
+    "payload": {
+      "slug": "senior-kotlin-berlin-no-salary",
+      "title": "Senior Kotlin Engineer",
+      "company": {"name": "FinBerlin GmbH"},
+      "hires_in_brazil": "yes",
+      "seniority": "senior",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "FinBerlin GmbH is a German fintech startup headquartered in Munich."
+    },
+    "expected": {
+      "source": "estimated",
+      "country": "DE",
+      "currency": "EUR",
+      "original_period": "monthly"
+    }
+  },
+  {
+    "id": "17_absent_salary_with_only_stipend_noise_falls_back_to_estimated",
+    "payload": {
+      "slug": "senior-eng-only-stipend",
+      "title": "Senior Backend Engineer",
+      "company": {"name": "RemoteCo"},
+      "hires_in_brazil": "yes",
+      "seniority": "senior",
+      "hiring_models": ["pj"],
+      "salary": null,
+      "description": "We raised $45 million in Series B funding and offer a $500 home office equipment stipend plus $100/month wellness reimbursement."
+    },
+    "expected": {
+      "source": "estimated",
+      "country": "US",
+      "currency": "USD",
+      "original_period": "monthly"
+    }
+  }
+]
