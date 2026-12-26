@@ -1049,6 +1049,110 @@ class JobRepository:
             )
             return self._require_job_in_tx(conn, slug)
 
+    def reactivate_cutoff_job(
+        self,
+        slug: str,
+        *,
+        cutoff_details: CutoffDetails,
+        match_score: float,
+    ) -> JobRecord:
+        """Reativa exclusivamente vaga `NEW` com `dismiss_source='cutoff'`.
+
+        Defesa em profundidade: jamais reativa vagas `manual`, `remote`, `READY_TO_APPLY`
+        ou `APPLIED`.
+        """
+        now = self._now_iso()
+        with self.transaction() as conn:
+            current = self._require_job_in_tx(conn, slug)
+            if current.status != JobStatus.NEW:
+                raise InvalidStateTransitionError(
+                    f"Não é permitido reativar {slug!r} em estado {current.status.value} "
+                    "(esperado NEW)."
+                )
+            if not current.dismissed:
+                raise InvalidStateTransitionError(
+                    f"A vaga {slug!r} não está descartada (dismissed=0)."
+                )
+            if current.dismiss_source != DismissSource.CUTOFF.value:
+                raise InvalidStateTransitionError(
+                    f"Proteção de decisão: {slug!r} possui "
+                    f"dismiss_source={current.dismiss_source!r} (permitido apenas 'cutoff')."
+                )
+            cursor = conn.execute(
+                """
+                UPDATE jobs
+                SET dismissed = 0,
+                    last_error = NULL,
+                    dismiss_source = NULL,
+                    dismiss_reason_code = NULL,
+                    match_score = ?,
+                    cutoff_details_json = ?,
+                    updated_at = ?
+                WHERE slug = ?
+                  AND status = 'NEW'
+                  AND dismissed = 1
+                  AND dismiss_source = 'cutoff'
+                """,
+                (
+                    float(match_score),
+                    cutoff_details.model_dump_json(),
+                    now,
+                    slug,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise InvalidStateTransitionError(
+                    f"Falha ao reativar vaga de cutoff {slug!r}: condição de guarda não satisfeita."
+                )
+            return self._require_job_in_tx(conn, slug)
+
+    def reset_exhausted_build_job(
+        self,
+        slug: str,
+        *,
+        max_attempts: int = 3,
+    ) -> JobRecord:
+        """Zera `attempts` exclusivamente para vaga `NEW` não descartada e `build_exhausted`."""
+        if max_attempts < 1:
+            raise ValueError("O parâmetro 'max_attempts' deve ser >= 1.")
+        now = self._now_iso()
+        with self.transaction() as conn:
+            current = self._require_job_in_tx(conn, slug)
+            if current.status != JobStatus.NEW:
+                raise InvalidStateTransitionError(
+                    f"Não é permitido zerar tentativas de {slug!r} em estado "
+                    f"{current.status.value} (esperado NEW)."
+                )
+            if current.dismissed:
+                raise InvalidStateTransitionError(
+                    f"Não é permitido zerar tentativas de vaga descartada {slug!r} "
+                    f"(dismiss_source={current.dismiss_source!r})."
+                )
+            is_exhausted = (
+                current.attempts >= max_attempts
+                or current.dismiss_source == DismissSource.BUILD_EXHAUSTED.value
+            )
+            if not is_exhausted:
+                raise InvalidStateTransitionError(
+                    f"A vaga {slug!r} não atingiu exaustão de build "
+                    f"(attempts={current.attempts} < {max_attempts})."
+                )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET attempts = 0,
+                    last_error = NULL,
+                    dismiss_source = NULL,
+                    dismiss_reason_code = NULL,
+                    updated_at = ?
+                WHERE slug = ?
+                  AND status = 'NEW'
+                  AND dismissed = 0
+                """,
+                (now, slug),
+            )
+            return self._require_job_in_tx(conn, slug)
+
     def list_ready_queue(self) -> list[ReadyQueueItem]:
         """Lista vagas em `READY_TO_APPLY` não descartadas, sinalizando `apply_url` duplicada."""
         with self.transaction() as conn:
