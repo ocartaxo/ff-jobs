@@ -859,3 +859,80 @@ class FunnelMetrics(StrictSchema):
     median_days_to_rejection: float | None = Field(default=None, ge=0.0)
     by_company: list[CompanyFunnelMetrics] = Field(default_factory=list)
     computed_at: str | None = None
+
+
+GapClassification = Literal["potential_indexing_or_synonym_gap", "portfolio_gap"]
+
+
+class RejectedCountBucket(StrictSchema):
+    """Bucket de contagem e participação relativa em `RejectedReport`."""
+
+    key: NonBlankStr
+    count: int = Field(ge=0)
+    share: float = Field(ge=0.0, le=1.0)
+
+
+class MissingMustHaveStat(StrictSchema):
+    """Estatística de `must_have` ausente com classificação anti-alucinação."""
+
+    canonical_term: NonBlankStr
+    display_term: NonBlankStr
+    count: int = Field(ge=1)
+    job_slugs: list[NonBlankStr] = Field(default_factory=list)
+    gap_type: GapClassification
+    gap_hint: NonBlankStr
+
+
+class NearMissJob(StrictSchema):
+    """Vaga barrada por `low_coverage` dentro da janela `near_miss_delta`."""
+
+    slug: NonBlankStr
+    company: str = ""
+    title: str = ""
+    coverage: float = Field(ge=0.0, le=1.0)
+    min_must_have_score: float = Field(ge=0.0, le=1.0)
+    gap_to_cutoff: float = Field(ge=0.0, le=1.0)
+    weighted_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    missing_must_haves: list[str] = Field(default_factory=list)
+    matched_must_haves: list[str] = Field(default_factory=list)
+    salary_display: str | None = None
+    is_legacy: StrictBool = False
+    updated_at: str = ""
+
+
+class RejectedJobEntry(StrictSchema):
+    """Resumo tabular de uma vaga ignorada/descartada no relatório analítico."""
+
+    slug: NonBlankStr
+    company: str = ""
+    title: str = ""
+    dismiss_source: NonBlankStr
+    dismiss_reason_code: NonBlankStr
+    match_score: float | None = None
+    must_have_coverage: float | None = None
+    attempts: int = Field(default=0, ge=0)
+    salary_display: str | None = None
+    reason_summary: str = ""
+    is_legacy: StrictBool = False
+    updated_at: str = ""
+
+
+class RejectedReport(StrictSchema):
+    """Relatório determinístico consolidado de vagas ignoradas (`ff-jobs rejected`)."""
+
+    total_rejected: int = Field(default=0, ge=0)
+    cutoff_count: int = Field(default=0, ge=0)
+    build_exhausted_count: int = Field(default=0, ge=0)
+    manual_count: int = Field(default=0, ge=0)
+    remote_count: int = Field(default=0, ge=0)
+    legacy_count: int = Field(default=0, ge=0)
+    near_miss_delta: float = Field(default=0.15, ge=0.0, le=1.0)
+    since_days: int | None = Field(default=None, ge=1)
+    source_filter: str | None = None
+    reason_filter: str | None = None
+    by_source: list[RejectedCountBucket] = Field(default_factory=list)
+    by_reason_code: list[RejectedCountBucket] = Field(default_factory=list)
+    missing_must_haves: list[MissingMustHaveStat] = Field(default_factory=list)
+    near_misses: list[NearMissJob] = Field(default_factory=list)
+    items: list[RejectedJobEntry] = Field(default_factory=list)
+    computed_at: str | None = None
