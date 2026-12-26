@@ -30,6 +30,7 @@ from ff_jobs.schemas import (
     CVSkillItem,
     EvidenceGraph,
     JobSpec,
+    RejectedReport,
 )
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
 from ff_jobs.verify import ensure_baseline
@@ -578,3 +579,286 @@ def test_cross_feature_e2e_on_migrated_legacy_jobs_db(
     # Integridade final do banco migrado
     with sqlite3.connect(snapshot_db) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+def test_e2e_calibration_cycle_on_migrated_legacy_jobs_db(
+    tmp_path: Path,
+    e2e_baseline_file: Path,
+) -> None:
+    """E2E: index -> build (cutoff) -> rejected -> index(Go) -> reevaluate -> build (5/5)."""
+    snapshot_db = tmp_path / "data" / "calibration_snapshot.db"
+    _prepare_legacy_snapshot(snapshot_db)
+    repository = JobRepository(snapshot_db)
+
+    with sqlite3.connect(snapshot_db) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        assert {
+            "dismiss_source",
+            "dismiss_reason_code",
+            "cutoff_details_json",
+            "job_spec_json",
+        } <= cols
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO jobs (slug, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("invalid-cal-status", "INVALID", "2026-12-26T00:00:00Z", "2026-12-26T00:00:00Z"),
+            )
+
+    repository.upsert_new_job(
+        slug="calibration-near-miss-role",
+        company="CalibCo",
+        title="Senior Backend Engineer",
+        apply_url="https://calibco.test/jobs/1",
+        salary="US$ 108K - US$ 120K/year",
+        hiring_models=["pj"],
+        raw_payload={
+            "hires_in_brazil": "yes",
+            "description": "Python, FastAPI, Go, Redis, PostgreSQL and Docker.",
+        },
+    )
+    repository.upsert_new_job(
+        slug="calibration-manual-keep",
+        company="IgnoreCo",
+        title="Senior Python Engineer",
+        apply_url="https://ignoreco.test/jobs/2",
+        hiring_models=["pj"],
+    )
+
+    repo_dir = tmp_path / "candidate-repo"
+    _create_candidate_repo(repo_dir)
+    metrics_file = tmp_path / "business_metrics.yaml"
+    metrics_file.write_text(
+        "metrics:\n"
+        '  - id: "metric:latencia-p99"\n'
+        '    term: "Redução de 40% na latência p99"\n'
+        '  - id: "metric:idioma-en"\n'
+        '    term: "Inglês Avançado (C1)"\n',
+        encoding="utf-8",
+    )
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("min_must_have_score: 0.60\n", encoding="utf-8")
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f'git_author: "maria@exemplo.com"\n'
+        f'repos:\n  - "{repo_dir.as_posix()}"\n'
+        f'business_metrics_path: "{metrics_file.as_posix()}"\n'
+        f'template_path: "{TEMPLATE_PATH.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    evidence_file = tmp_path / "data" / "evidence_graph.json"
+    output_dir = tmp_path / "output"
+    env = {
+        "COLUMNS": "240",
+        "FF_JOBS_DB_PATH": str(snapshot_db),
+        "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+        "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+        "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+        "FF_JOBS_BASELINE_PATH": str(e2e_baseline_file),
+        "FF_JOBS_OUTPUT_DIR": str(output_dir),
+    }
+
+    runner = CliRunner()
+
+    # Proteção humana: descarte manual antes do ciclo
+    res_dismiss = runner.invoke(
+        create_app(),
+        ["dismiss", "calibration-manual-keep", "--reason", "Fora de interesse"],
+        env=env,
+    )
+    assert res_dismiss.exit_code == 0, res_dismiss.output
+
+    # Passo A: index inicial (sem Go e sem Redis)
+    assert runner.invoke(create_app(), ["index"], env=env).exit_code == 0
+
+    spec_json = JobSpec(
+        hard_blockers=[],
+        must_haves=["Python", "FastAPI", "Go", "Redis"],
+        nice_to_haves=["PostgreSQL", "Docker"],
+        detected_language="pt",
+    ).model_dump_json()
+
+    synth_calls = 0
+
+    def initial_build_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal synth_calls
+        body = json.loads(request.content.decode("utf-8"))
+        if "must_haves" in json.dumps(body.get("generationConfig", {})):
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": spec_json}]}}]},
+            )
+        synth_calls += 1
+        raise AssertionError("synthesize_cv não deve ser chamado quando reprova no cutoff!")
+
+    def make_initial_llm() -> StructuredHTTPLLMClient:
+        return create_llm_client_from_env(
+            environ={"GEMINI_API_KEY": "cal-key"},
+            transport=httpx.MockTransport(initial_build_handler),
+            sleep_fn=lambda _: None,
+        )
+
+    # Passo B: build reprova no cutoff (0.50 < 0.60) e grava auditoria estruturada
+    res_cut = runner.invoke(
+        create_app(llm_factory=make_initial_llm),
+        ["build", "--slug", "calibration-near-miss-role"],
+        env=env,
+    )
+    assert res_cut.exit_code == 0, res_cut.output
+    assert synth_calls == 0
+
+    cut_job = repository.get_job("calibration-near-miss-role")
+    assert cut_job is not None
+    assert cut_job.dismissed is True
+    assert cut_job.dismiss_source == "cutoff"
+    assert cut_job.dismiss_reason_code == "low_coverage"
+    assert cut_job.parse_job_spec() is not None
+    cut_details = cut_job.parse_cutoff_details()
+    assert cut_details is not None
+    assert cut_details.approved is False
+    assert cut_details.must_have_coverage == pytest.approx(0.50)
+    assert cut_job.salary_currency == "USD"
+    assert cut_job.salary_monthly_min == pytest.approx(9000.0)
+    assert cut_job.salary_monthly_max == pytest.approx(10000.0)
+
+    # Passo C: rejected identifica near-miss, faltantes (Go, Redis) e manual
+    res_rej = runner.invoke(
+        create_app(),
+        ["rejected", "--json", "--near-miss-delta", "0.15", "--limit", "100"],
+        env=env,
+    )
+    assert res_rej.exit_code == 0, res_rej.output
+    rej_report = RejectedReport.model_validate_json(res_rej.output)
+    assert rej_report.manual_count >= 1
+    nm_by_slug = {nm.slug: nm for nm in rej_report.near_misses}
+    assert "calibration-near-miss-role" in nm_by_slug
+    nm = nm_by_slug["calibration-near-miss-role"]
+    assert nm.coverage == pytest.approx(0.50)
+    assert nm.gap_to_cutoff == pytest.approx(0.10)
+    assert nm.missing_must_haves == ["Go", "Redis"]
+    assert nm.salary_display is not None and "9,000" in nm.salary_display
+    missing_terms = {stat.canonical_term for stat in rej_report.missing_must_haves}
+    assert {"go", "redis"} <= missing_terms
+
+    # Passo D: adiciona código autoral Go no repositório + atualiza métricas + reindexa
+    (repo_dir / "go.mod").write_text("module example.com/payments\n\ngo 1.22\n", encoding="utf-8")
+    (repo_dir / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    _git(repo_dir, "add", ".", author_name="Maria Silva", author_email="maria@exemplo.com")
+    _git(
+        repo_dir,
+        "commit",
+        "-m",
+        "feat: add Go worker",
+        author_name="Maria Silva",
+        author_email="maria@exemplo.com",
+    )
+    metrics_file.write_text(
+        "metrics:\n"
+        '  - id: "metric:latencia-p99"\n'
+        '    term: "Redução de 40% na latência p99"\n'
+        '  - id: "metric:idioma-en"\n'
+        '    term: "Inglês Avançado (C1)"\n',
+        encoding="utf-8",
+    )
+    assert runner.invoke(create_app(), ["index"], env=env).exit_code == 0
+    updated_graph = EvidenceGraph.model_validate_json(evidence_file.read_text(encoding="utf-8"))
+    assert updated_graph.has_term("Go", only_code_authored=True)
+
+    def _fail_llm() -> StructuredHTTPLLMClient:
+        raise AssertionError("LLM não pode ser chamado em reevaluate!")
+
+    def _fail_rebase() -> object:
+        raise AssertionError("Rebase não pode ser chamado em reevaluate!")
+
+    offline_app = create_app(rebase_factory=_fail_rebase, llm_factory=_fail_llm)
+
+    # Passo E: reevaluate --dry-run (0 HTTP / 0 tokens, sem mutação)
+    res_dry = runner.invoke(offline_app, ["reevaluate", "--dry-run"], env=env)
+    assert res_dry.exit_code == 0, res_dry.output
+    assert "REPROVADA -> APROVADA" in res_dry.output
+    assert "0.50 -> 0.75" in res_dry.output
+    assert "Go" in res_dry.output
+    still_dismissed = repository.get_job("calibration-near-miss-role")
+    assert still_dismissed is not None and still_dismissed.dismissed is True
+
+    # Passo F: reevaluate --apply reativa SOMENTE calibration-near-miss-role
+    res_apply = runner.invoke(offline_app, ["reevaluate", "--apply"], env=env)
+    assert res_apply.exit_code == 0, res_apply.output
+    reactivated = repository.get_job("calibration-near-miss-role")
+    assert reactivated is not None
+    assert reactivated.status == JobStatus.NEW
+    assert reactivated.dismissed is False
+    assert reactivated.dismiss_source is None
+    new_details = reactivated.parse_cutoff_details()
+    assert new_details is not None
+    assert new_details.approved is True
+    assert new_details.must_have_coverage == pytest.approx(0.75)
+
+    manual_kept = repository.get_job("calibration-manual-keep")
+    assert manual_kept is not None
+    assert manual_kept.dismissed is True
+    assert manual_kept.dismiss_source == "manual"
+
+    # Passo G: build agora passa (0.75 >= 0.60) e atinge 5/5 Gates PASS com LuaLaTeX real
+    cv_obj = _make_cv_for_highlights(updated_graph)
+    go_ev = updated_graph.find_by_term("Go", only_code_authored=True)[0].id
+    updated_skills = list(cv_obj.skills)
+    updated_skills[0] = updated_skills[0].model_copy(
+        update={
+            "items": [
+                *updated_skills[0].items,
+                CVSkillItem(name="Go", evidence_ref=go_ev),
+            ]
+        }
+    )
+    cv_json = cv_obj.model_copy(update={"skills": updated_skills}).model_dump_json()
+
+    def final_build_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_spec = "must_haves" in json.dumps(body.get("generationConfig", {}))
+        payload = spec_json if is_spec else cv_json
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": payload}]}}]},
+        )
+
+    def make_final_llm() -> StructuredHTTPLLMClient:
+        return create_llm_client_from_env(
+            environ={"GEMINI_API_KEY": "cal-key"},
+            transport=httpx.MockTransport(final_build_handler),
+            sleep_fn=lambda _: None,
+        )
+
+    res_final = runner.invoke(
+        create_app(llm_factory=make_final_llm),
+        ["build", "--slug", "calibration-near-miss-role"],
+        env=env,
+    )
+    assert res_final.exit_code == 0, res_final.output
+
+    ready = repository.get_job("calibration-near-miss-role")
+    assert ready is not None
+    assert ready.status == JobStatus.READY_TO_APPLY, (
+        f"last_error={ready.last_error}\n{res_final.output}"
+    )
+    assert ready.cv_pdf_path is not None and Path(ready.cv_pdf_path).is_file()
+    report_path = output_dir / "calibration-near-miss-role" / "verification_report.json"
+    ver_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert ver_report["passed"] is True
+    assert ver_report["passed_gates"] == 5
+
+    # Passo H: integridade final e leitura tolerante a rollback (SELECT de colunas legadas)
+    with sqlite3.connect(snapshot_db) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        row = conn.execute(
+            """
+            SELECT slug, status, dismissed, match_score, cv_pdf_path, cv_sha256
+            FROM jobs WHERE slug = ?
+            """,
+            ("calibration-near-miss-role",),
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "calibration-near-miss-role"
+        assert row[1] == "READY_TO_APPLY"
+        assert row[2] == 0
+        assert row[5] is not None and len(row[5]) == 64
