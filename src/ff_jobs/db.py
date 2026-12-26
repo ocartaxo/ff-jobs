@@ -16,8 +16,12 @@ from uuid import uuid4
 from ff_jobs.salary import format_monthly_salary_values
 from ff_jobs.schemas import (
     ApplicationStage,
+    CutoffDetails,
+    DismissReasonCode,
+    DismissSource,
     EmailCategory,
     EmailClassification,
+    JobSpec,
     RawEmailEnvelope,
     SalaryInfo,
 )
@@ -90,6 +94,10 @@ class JobRecord:
     salary_monthly_max: float | None = None
     salary_confidence: float | None = None
     salary_rationale: str | None = None
+    dismiss_source: str | None = None
+    dismiss_reason_code: str | None = None
+    cutoff_details_json: str | None = None
+    job_spec_json: str | None = None
 
     def format_monthly_salary(self) -> str:
         """Formata a faixa salarial mensal persistida nas colunas ortogonais do SQLite."""
@@ -100,6 +108,18 @@ class JobRecord:
             source=self.salary_source,
             country=self.salary_country,
         )
+
+    def parse_cutoff_details(self) -> CutoffDetails | None:
+        """Desserializa e valida `cutoff_details_json`, ou retorna `None` se ausente."""
+        if not self.cutoff_details_json:
+            return None
+        return CutoffDetails.model_validate_json(self.cutoff_details_json)
+
+    def parse_job_spec(self) -> JobSpec | None:
+        """Desserializa e valida `job_spec_json`, ou retorna `None` se ausente."""
+        if not self.job_spec_json:
+            return None
+        return JobSpec.model_validate_json(self.job_spec_json)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +187,8 @@ class EmailClassificationRecord:
 
 _APPLICATION_STAGES_SQL = ", ".join(f"'{stage.value}'" for stage in ApplicationStage)
 _EMAIL_CATEGORIES_SQL = ", ".join(f"'{category.value}'" for category in EmailCategory)
+_DISMISS_SOURCES_SQL = ", ".join(f"'{src.value}'" for src in DismissSource)
+_DISMISS_REASON_CODES_SQL = ", ".join(f"'{code.value}'" for code in DismissReasonCode)
 
 TABLES_SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS jobs (
@@ -207,7 +229,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     salary_monthly_min REAL,
     salary_monthly_max REAL,
     salary_confidence REAL,
-    salary_rationale TEXT
+    salary_rationale TEXT,
+    dismiss_source TEXT
+        CHECK (dismiss_source IS NULL OR dismiss_source IN ({_DISMISS_SOURCES_SQL})),
+    dismiss_reason_code TEXT
+        CHECK (dismiss_reason_code IS NULL OR dismiss_reason_code IN ({_DISMISS_REASON_CODES_SQL})),
+    cutoff_details_json TEXT,
+    job_spec_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_sync_state (
@@ -267,6 +295,9 @@ CREATE INDEX IF NOT EXISTS idx_jobs_apply_url
 
 CREATE INDEX IF NOT EXISTS idx_jobs_stage
     ON jobs (stage);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_dismiss_source
+    ON jobs (dismiss_source);
 
 CREATE INDEX IF NOT EXISTS idx_email_messages_thread_root
     ON email_messages (thread_root_id);
@@ -338,6 +369,10 @@ _OPTIONAL_JOB_COLUMNS: tuple[str, ...] = (
     "salary_monthly_max",
     "salary_confidence",
     "salary_rationale",
+    "dismiss_source",
+    "dismiss_reason_code",
+    "cutoff_details_json",
+    "job_spec_json",
 )
 
 
@@ -367,6 +402,18 @@ def _opt_row_float(row: sqlite3.Row, row_keys: Sequence[str], col: str) -> float
         return None
     val = row[col]
     return float(val) if val is not None else None
+
+
+def _normalize_dismiss_source(value: DismissSource | str | None) -> str | None:
+    if value is None:
+        return None
+    return DismissSource(value).value
+
+
+def _normalize_dismiss_reason_code(value: DismissReasonCode | str | None) -> str | None:
+    if value is None:
+        return None
+    return DismissReasonCode(value).value
 
 
 def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
@@ -412,6 +459,10 @@ def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
         salary_monthly_max=_opt_row_float(row, row_keys, "salary_monthly_max"),
         salary_confidence=_opt_row_float(row, row_keys, "salary_confidence"),
         salary_rationale=_opt_row_str(row, row_keys, "salary_rationale"),
+        dismiss_source=_opt_row_str(row, row_keys, "dismiss_source"),
+        dismiss_reason_code=_opt_row_str(row, row_keys, "dismiss_reason_code"),
+        cutoff_details_json=_opt_row_str(row, row_keys, "cutoff_details_json"),
+        job_spec_json=_opt_row_str(row, row_keys, "job_spec_json"),
     )
 
 
@@ -563,6 +614,29 @@ class JobRepository:
             for sal_real_col in ("salary_monthly_min", "salary_monthly_max", "salary_confidence"):
                 if sal_real_col not in job_columns:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {sal_real_col} REAL")
+
+            if "dismiss_source" not in job_columns:
+                conn.execute(
+                    f"""
+                    ALTER TABLE jobs
+                    ADD COLUMN dismiss_source TEXT
+                        CHECK (dismiss_source IS NULL OR dismiss_source IN ({_DISMISS_SOURCES_SQL}))
+                    """
+                )
+            if "dismiss_reason_code" not in job_columns:
+                conn.execute(
+                    f"""
+                    ALTER TABLE jobs
+                    ADD COLUMN dismiss_reason_code TEXT
+                        CHECK (
+                            dismiss_reason_code IS NULL
+                            OR dismiss_reason_code IN ({_DISMISS_REASON_CODES_SQL})
+                        )
+                    """
+                )
+            for audit_text_col in ("cutoff_details_json", "job_spec_json"):
+                if audit_text_col not in job_columns:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {audit_text_col} TEXT")
 
             conn.executescript(INDEXES_SCHEMA_SQL)
 
@@ -744,6 +818,8 @@ class JobRepository:
         synth_requested_model: str | None = None,
         synth_actual_model: str | None = None,
         salary_info: SalaryInfo | None = None,
+        cutoff_details: CutoffDetails | None = None,
+        job_spec: JobSpec | None = None,
     ) -> JobRecord:
         """Transiciona `NEW` -> `READY_TO_APPLY`, grava artefatos e limpa `last_error`."""
         now = self._now_iso()
@@ -763,6 +839,8 @@ class JobRepository:
                     cv_pdf_path = ?,
                     cv_sha256 = ?,
                     last_error = NULL,
+                    dismiss_source = NULL,
+                    dismiss_reason_code = NULL,
                     cv_generated_at = ?,
                     llm_provider = COALESCE(?, llm_provider),
                     extract_requested_model = COALESCE(?, extract_requested_model),
@@ -776,6 +854,8 @@ class JobRepository:
                     salary_monthly_max = COALESCE(?, salary_monthly_max),
                     salary_confidence = COALESCE(?, salary_confidence),
                     salary_rationale = COALESCE(?, salary_rationale),
+                    cutoff_details_json = COALESCE(?, cutoff_details_json),
+                    job_spec_json = COALESCE(?, job_spec_json),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
@@ -797,6 +877,8 @@ class JobRepository:
                     salary_info.monthly_max if salary_info else None,
                     salary_info.confidence if salary_info else None,
                     salary_info.rationale if salary_info else None,
+                    cutoff_details.model_dump_json() if cutoff_details else None,
+                    job_spec.model_dump_json() if job_spec else None,
                     now,
                     slug,
                 ),
@@ -814,8 +896,13 @@ class JobRepository:
         synth_requested_model: str | None = None,
         synth_actual_model: str | None = None,
         salary_info: SalaryInfo | None = None,
+        cutoff_details: CutoffDetails | None = None,
+        job_spec: JobSpec | None = None,
+        max_attempts: int = 3,
     ) -> JobRecord:
-        """Incrementa `attempts`, registra `last_error` e mantém a vaga em `NEW`."""
+        """Incrementa `attempts`, registra `last_error` e marca `build_exhausted` no limite."""
+        if max_attempts < 1:
+            raise ValueError("O parâmetro 'max_attempts' deve ser >= 1.")
         now = self._now_iso()
         with self.transaction() as conn:
             current = self._require_job_in_tx(conn, slug)
@@ -824,12 +911,17 @@ class JobRepository:
                     f"Não é permitido registrar falha de build para {slug!r} em estado "
                     f"{current.status.value} (apenas vagas NEW podem registrar falha)."
                 )
+            exhausted = current.attempts + 1 >= max_attempts
+            new_source = DismissSource.BUILD_EXHAUSTED.value if exhausted else None
+            new_reason_code = DismissReasonCode.BUILD_FAILED.value if exhausted else None
             conn.execute(
                 """
                 UPDATE jobs
                 SET attempts = attempts + 1,
                     last_error = ?,
                     status = 'NEW',
+                    dismiss_source = COALESCE(?, dismiss_source),
+                    dismiss_reason_code = COALESCE(?, dismiss_reason_code),
                     llm_provider = COALESCE(?, llm_provider),
                     extract_requested_model = COALESCE(?, extract_requested_model),
                     extract_actual_model = COALESCE(?, extract_actual_model),
@@ -842,11 +934,15 @@ class JobRepository:
                     salary_monthly_max = COALESCE(?, salary_monthly_max),
                     salary_confidence = COALESCE(?, salary_confidence),
                     salary_rationale = COALESCE(?, salary_rationale),
+                    cutoff_details_json = COALESCE(?, cutoff_details_json),
+                    job_spec_json = COALESCE(?, job_spec_json),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
                 (
                     error_msg,
+                    new_source,
+                    new_reason_code,
                     llm_provider,
                     extract_requested_model,
                     extract_actual_model,
@@ -859,6 +955,8 @@ class JobRepository:
                     salary_info.monthly_max if salary_info else None,
                     salary_info.confidence if salary_info else None,
                     salary_info.rationale if salary_info else None,
+                    cutoff_details.model_dump_json() if cutoff_details else None,
+                    job_spec.model_dump_json() if job_spec else None,
                     now,
                     slug,
                 ),
@@ -875,8 +973,14 @@ class JobRepository:
         extract_requested_model: str | None = None,
         extract_actual_model: str | None = None,
         salary_info: SalaryInfo | None = None,
+        dismiss_source: DismissSource | str | None = None,
+        dismiss_reason_code: DismissReasonCode | str | None = None,
+        cutoff_details: CutoffDetails | None = None,
+        job_spec: JobSpec | None = None,
     ) -> JobRecord:
-        """Marca `dismissed = 1` preservando o `status` atual."""
+        """Marca `dismissed = 1` preservando o `status` atual e gravando auditoria estruturada."""
+        norm_source = _normalize_dismiss_source(dismiss_source)
+        norm_reason_code = _normalize_dismiss_reason_code(dismiss_reason_code)
         now = self._now_iso()
         with self.transaction() as conn:
             self._require_job_in_tx(conn, slug)
@@ -886,6 +990,10 @@ class JobRepository:
                 SET dismissed = 1,
                     match_score = COALESCE(?, match_score),
                     last_error = COALESCE(?, last_error),
+                    dismiss_source = COALESCE(?, dismiss_source),
+                    dismiss_reason_code = COALESCE(?, dismiss_reason_code),
+                    cutoff_details_json = COALESCE(?, cutoff_details_json),
+                    job_spec_json = COALESCE(?, job_spec_json),
                     llm_provider = COALESCE(?, llm_provider),
                     extract_requested_model = COALESCE(?, extract_requested_model),
                     extract_actual_model = COALESCE(?, extract_actual_model),
@@ -902,6 +1010,10 @@ class JobRepository:
                 (
                     match_score,
                     reason,
+                    norm_source,
+                    norm_reason_code,
+                    cutoff_details.model_dump_json() if cutoff_details else None,
+                    job_spec.model_dump_json() if job_spec else None,
                     llm_provider,
                     extract_requested_model,
                     extract_actual_model,
@@ -919,7 +1031,7 @@ class JobRepository:
             return self._require_job_in_tx(conn, slug)
 
     def reopen_dismissed(self, slug: str) -> JobRecord:
-        """Reabre uma vaga descartada (`dismissed = 0`), limpando `last_error`."""
+        """Reabre uma vaga descartada (`dismissed = 0`), limpando `last_error` e auditoria."""
         now = self._now_iso()
         with self.transaction() as conn:
             self._require_job_in_tx(conn, slug)
@@ -928,6 +1040,8 @@ class JobRepository:
                 UPDATE jobs
                 SET dismissed = 0,
                     last_error = NULL,
+                    dismiss_source = NULL,
+                    dismiss_reason_code = NULL,
                     updated_at = ?
                 WHERE slug = ?
                 """,
@@ -1019,6 +1133,10 @@ class JobRepository:
                     salary_monthly_max=rec.salary_monthly_max,
                     salary_confidence=rec.salary_confidence,
                     salary_rationale=rec.salary_rationale,
+                    dismiss_source=rec.dismiss_source,
+                    dismiss_reason_code=rec.dismiss_reason_code,
+                    cutoff_details_json=rec.cutoff_details_json,
+                    job_spec_json=rec.job_spec_json,
                     duplicate_apply_url=bool(peers),
                     duplicate_slugs=peers,
                 )

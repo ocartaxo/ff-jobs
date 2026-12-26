@@ -62,7 +62,7 @@ from ff_jobs.metrics import (
 )
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
-from ff_jobs.schemas import EmailCategory, EvidenceGraph
+from ff_jobs.schemas import DismissReasonCode, DismissSource, EmailCategory, EvidenceGraph
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
 
 
@@ -297,6 +297,18 @@ def create_app(
                         skip_slugs.add(tracked.slug)
                     elif tracked.etapa == "encerrada" or tracked.oculta:
                         skip_slugs.add(tracked.slug)
+                        existing = repository.get_job(tracked.slug)
+                        if (
+                            existing is not None
+                            and existing.status == JobStatus.NEW
+                            and not existing.dismissed
+                        ):
+                            repository.mark_dismissed(
+                                tracked.slug,
+                                reason="Vaga encerrada ou oculta no catálogo Rebase",
+                                dismiss_source=DismissSource.REMOTE,
+                                dismiss_reason_code=DismissReasonCode.REMOTE_CLOSED,
+                            )
 
                 filter_mapping = filters.model_dump()
                 for page_num in range(1, max_pages + 1):
@@ -682,7 +694,12 @@ def create_app(
         """Marca `dismissed = 1` preservando `status` e opcionalmente oculta no Rebase Jobs."""
         repository = JobRepository(db_path)
         try:
-            repository.mark_dismissed(slug, reason=reason)
+            repository.mark_dismissed(
+                slug,
+                reason=reason,
+                dismiss_source=DismissSource.MANUAL,
+                dismiss_reason_code=DismissReasonCode.MANUAL,
+            )
             if hide_remote:
                 with _managed_ctx(resolved_rebase_factory()) as rebase_client:
                     rebase_client.hide_job(slug)
