@@ -9,7 +9,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
@@ -63,6 +63,81 @@ class SupportedModelInfo:
     model_id: str
     aliases: tuple[str, ...]
     description: str
+
+
+@dataclass(frozen=True, slots=True)
+class LLMCallMetadata:
+    """Telemetria imutável do modelo requisitado vs. efetivamente utilizado em uma chamada."""
+
+    stage: str
+    provider: str
+    requested_model: str
+    actual_model: str
+    fallback_used: bool = False
+    tried_models: tuple[str, ...] = ()
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "provider": self.provider,
+            "requested_model": self.requested_model,
+            "actual_model": self.actual_model,
+            "fallback_used": self.fallback_used,
+            "tried_models": list(self.tried_models),
+        }
+
+    @classmethod
+    def from_json_dict(cls, data: Mapping[str, Any]) -> LLMCallMetadata:
+        raw_tried = data.get("tried_models")
+        tried = tuple(str(m) for m in raw_tried) if isinstance(raw_tried, Sequence) else ()
+        req = str(data["requested_model"])
+        act = str(data["actual_model"])
+        return cls(
+            stage=str(data.get("stage") or ""),
+            provider=str(data["provider"]),
+            requested_model=req,
+            actual_model=act,
+            fallback_used=bool(data.get("fallback_used", req != act)),
+            tried_models=tried,
+        )
+
+
+def resolve_llm_call_metadata(
+    llm_client: Any,
+    stage: Literal["extract_job_spec", "synthesize_cv"],
+) -> LLMCallMetadata | None:
+    """Extrai telemetria `(provider, requested_model, actual_model)` sem quebrar mocks simples."""
+    attr_name = (
+        "last_job_spec_call" if stage == "extract_job_spec" else "last_synthesize_cv_call"
+    )
+    recorded = getattr(llm_client, attr_name, None)
+    if isinstance(recorded, LLMCallMetadata):
+        return recorded
+
+    raw_provider = getattr(llm_client, "provider", None)
+    raw_actual = getattr(llm_client, "model", None)
+    if (
+        isinstance(raw_provider, str)
+        and raw_provider.strip()
+        and isinstance(raw_actual, str)
+        and raw_actual.strip()
+    ):
+        actual = raw_actual.strip()
+        raw_req = getattr(llm_client, "requested_model", None)
+        requested = (
+            raw_req.strip()
+            if isinstance(raw_req, str) and raw_req.strip()
+            else actual
+        )
+        return LLMCallMetadata(
+            stage=stage,
+            provider=raw_provider.strip(),
+            requested_model=requested,
+            actual_model=actual,
+            fallback_used=requested != actual,
+            tried_models=(actual,),
+        )
+    return None
 
 
 DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
@@ -813,6 +888,7 @@ class StructuredHTTPLLMClient:
         max_retries_429: int = 2,
         max_retries_timeout: int = 1,
         max_backoff_seconds: float = 45.0,
+        allow_fallback: bool | None = None,
     ) -> None:
         normalized_provider = normalize_provider_name(provider)
         clean_key = (api_key or "").strip()
@@ -834,7 +910,13 @@ class StructuredHTTPLLMClient:
         self._max_retries_timeout = max(0, max_retries_timeout)
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
         self._explicit_model = bool(model and model.strip())
+        self._allow_fallback = (
+            (not self._explicit_model) if allow_fallback is None else bool(allow_fallback)
+        )
         self._unusable_models: set[str] = set()
+        self.last_call_metadata: LLMCallMetadata | None = None
+        self.last_job_spec_call: LLMCallMetadata | None = None
+        self.last_synthesize_cv_call: LLMCallMetadata | None = None
 
         default_http_timeout = httpx.Timeout(
             DEFAULT_LLM_READ_TIMEOUT,
@@ -899,6 +981,7 @@ class StructuredHTTPLLMClient:
             if clean_key:
                 headers["Authorization"] = f"Bearer {clean_key}"
 
+        self.requested_model: str = self.model
         self.base_url = resolved_base
         self._client = httpx.Client(
             base_url=resolved_base,
@@ -971,7 +1054,7 @@ class StructuredHTTPLLMClient:
             self._sleep_fn(delay)
 
     def _build_candidate_models(self, fallback_chain: tuple[str, ...]) -> tuple[str, ...]:
-        if self._explicit_model:
+        if not self._allow_fallback:
             return (self.model,)
         ordered = (self.model, *(m for m in fallback_chain if m != self.model))
         usable = tuple(m for m in ordered if m not in self._unusable_models)
@@ -990,6 +1073,8 @@ class StructuredHTTPLLMClient:
         effective_temperature = (
             self.temperature if temperature_override is None else float(temperature_override)
         )
+        actual_model = self.model
+        tried_models: list[str] = []
 
         if self.provider == "openai":
             candidate_models = self._build_candidate_models(DEFAULT_OPENAI_FALLBACK_MODELS)
@@ -999,6 +1084,7 @@ class StructuredHTTPLLMClient:
             last_429_response: httpx.Response | None = None
 
             for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
                 request_body: dict[str, Any] = {
                     "model": candidate_model,
                     "temperature": effective_temperature,
@@ -1018,7 +1104,7 @@ class StructuredHTTPLLMClient:
                 try:
                     resp = self._post_with_retry_429("/chat/completions", request_body)
                 except LLMConfigurationError as exc:
-                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                    if "Timeout ao chamar provedor" in str(exc) and self._allow_fallback:
                         tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
@@ -1033,13 +1119,14 @@ class StructuredHTTPLLMClient:
                 response = resp
                 if resp.status_code == 429:
                     last_429_response = resp
-                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                    if self._allow_fallback and _is_unrecoverable_model_quota_429(resp):
                         self._unusable_models.add(candidate_model)
-                elif resp.status_code == 404 and not self._explicit_model:
+                elif resp.status_code == 404 and self._allow_fallback:
                     self._unusable_models.add(candidate_model)
-                if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
+                if resp.status_code in (404, 429, 503, 504) and self._allow_fallback:
                     continue
                 self.model = candidate_model
+                actual_model = candidate_model
                 break
 
             models_info = ", ".join(tried_details)
@@ -1051,7 +1138,7 @@ class StructuredHTTPLLMClient:
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor OpenAI.")
             if response.status_code == 429 or (
                 response.status_code == 404
-                and not self._explicit_model
+                and self._allow_fallback
                 and last_429_response is not None
             ):
                 quota_resp = response if response.status_code == 429 else last_429_response
@@ -1088,6 +1175,7 @@ class StructuredHTTPLLMClient:
             last_429_response = None
 
             for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
                 request_body = {
                     "model": candidate_model,
                     "max_tokens": self._max_tokens,
@@ -1105,7 +1193,7 @@ class StructuredHTTPLLMClient:
                 try:
                     resp = self._post_with_retry_429("/v1/messages", request_body)
                 except LLMConfigurationError as exc:
-                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                    if "Timeout ao chamar provedor" in str(exc) and self._allow_fallback:
                         tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
@@ -1115,13 +1203,14 @@ class StructuredHTTPLLMClient:
                 response = resp
                 if resp.status_code == 429:
                     last_429_response = resp
-                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                    if self._allow_fallback and _is_unrecoverable_model_quota_429(resp):
                         self._unusable_models.add(candidate_model)
-                elif resp.status_code == 404 and not self._explicit_model:
+                elif resp.status_code == 404 and self._allow_fallback:
                     self._unusable_models.add(candidate_model)
-                if resp.status_code in (404, 429, 503, 504, 529) and not self._explicit_model:
+                if resp.status_code in (404, 429, 503, 504, 529) and self._allow_fallback:
                     continue
                 self.model = candidate_model
+                actual_model = candidate_model
                 break
 
             models_info = ", ".join(tried_details)
@@ -1133,7 +1222,7 @@ class StructuredHTTPLLMClient:
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Claude.")
             if response.status_code == 429 or (
                 response.status_code == 404
-                and not self._explicit_model
+                and self._allow_fallback
                 and last_429_response is not None
             ):
                 quota_resp = response if response.status_code == 429 else last_429_response
@@ -1170,6 +1259,8 @@ class StructuredHTTPLLMClient:
                 ) from exc
         elif self.provider == "ollama":
             # API nativa do Ollama (/api/chat) com Structured Outputs via campo `format`
+            tried_models.append(self.model)
+            actual_model = self.model
             ollama_schema = to_gemini_json_schema(model_cls)
             request_body = {
                 "model": self.model,
@@ -1235,6 +1326,7 @@ class StructuredHTTPLLMClient:
             last_429_response = None
 
             for candidate_model in candidate_models:
+                tried_models.append(candidate_model)
                 gen_config = dict(base_gen_config)
                 if self.thinking_level and "gemma" not in candidate_model.lower():
                     gen_config["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
@@ -1248,7 +1340,7 @@ class StructuredHTTPLLMClient:
                 try:
                     resp = self._post_with_retry_429(model_path, request_body)
                 except LLMConfigurationError as exc:
-                    if "Timeout ao chamar provedor" in str(exc) and not self._explicit_model:
+                    if "Timeout ao chamar provedor" in str(exc) and self._allow_fallback:
                         tried_details.append(f"{candidate_model} (timeout)")
                         last_timeout_err = exc
                         continue
@@ -1270,13 +1362,14 @@ class StructuredHTTPLLMClient:
                 response = resp
                 if resp.status_code == 429:
                     last_429_response = resp
-                    if not self._explicit_model and _is_unrecoverable_model_quota_429(resp):
+                    if self._allow_fallback and _is_unrecoverable_model_quota_429(resp):
                         self._unusable_models.add(candidate_model)
-                elif resp.status_code == 404 and not self._explicit_model:
+                elif resp.status_code == 404 and self._allow_fallback:
                     self._unusable_models.add(candidate_model)
-                if resp.status_code in (404, 429, 503, 504) and not self._explicit_model:
+                if resp.status_code in (404, 429, 503, 504) and self._allow_fallback:
                     continue
                 self.model = candidate_model
+                actual_model = candidate_model
                 break
 
             models_info = ", ".join(tried_details)
@@ -1288,7 +1381,7 @@ class StructuredHTTPLLMClient:
                 raise LLMConfigurationError("Nenhuma resposta obtida do provedor Gemini.")
             if response.status_code == 429 or (
                 response.status_code == 404
-                and not self._explicit_model
+                and self._allow_fallback
                 and last_429_response is not None
             ):
                 quota_resp = response if response.status_code == 429 else last_429_response
@@ -1326,12 +1419,23 @@ class StructuredHTTPLLMClient:
 
         try:
             if isinstance(raw_content, str):
-                return model_cls.model_validate_json(raw_content)
-            return model_cls.model_validate(raw_content)
+                validated = model_cls.model_validate_json(raw_content)
+            else:
+                validated = model_cls.model_validate(raw_content)
         except ValidationError as exc:
             raise LLMOutputValidationError(
                 f"Falha de validação Pydantic em {schema_name}: {exc}"
             ) from exc
+
+        self.last_call_metadata = LLMCallMetadata(
+            stage=schema_name,
+            provider=self.provider,
+            requested_model=self.requested_model,
+            actual_model=actual_model,
+            fallback_used=actual_model != self.requested_model,
+            tried_models=tuple(tried_models),
+        )
+        return validated
 
     def extract_job_spec(
         self,
@@ -1340,17 +1444,24 @@ class StructuredHTTPLLMClient:
         evidence_graph: EvidenceGraph,
         candidate_context: Mapping[str, Any] | None = None,
     ) -> JobSpec:
+        self.last_job_spec_call = None
         sys_prompt, usr_prompt = _build_job_spec_prompts(
             job_payload,
             evidence_graph,
             candidate_context=candidate_context,
         )
-        return self._call_structured(
+        result = self._call_structured(
             schema_name="job_spec",
             model_cls=JobSpec,
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
         )
+        if self.last_call_metadata is not None:
+            self.last_job_spec_call = replace(
+                self.last_call_metadata,
+                stage="extract_job_spec",
+            )
+        return result
 
     def synthesize_cv(
         self,
@@ -1362,6 +1473,7 @@ class StructuredHTTPLLMClient:
         gate_errors: Sequence[str] = (),
         previous_cv_data: CVData | None = None,
     ) -> CVData:
+        self.last_synthesize_cv_call = None
         sys_prompt, usr_prompt = _build_cv_synthesis_prompts(
             job_payload=job_payload,
             job_spec=job_spec,
@@ -1370,12 +1482,18 @@ class StructuredHTTPLLMClient:
             gate_errors=gate_errors,
             previous_cv_data=previous_cv_data,
         )
-        return self._call_structured(
+        result = self._call_structured(
             schema_name="cv_data",
             model_cls=CVData,
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
         )
+        if self.last_call_metadata is not None:
+            self.last_synthesize_cv_call = replace(
+                self.last_call_metadata,
+                stage="synthesize_cv",
+            )
+        return result
 
     def classify_recruitment_email(
         self,

@@ -478,9 +478,10 @@ def create_app(
         table.add_column("Slug", style="cyan")
         table.add_column("Empresa")
         table.add_column("Cargo")
-        table.add_column("Resultado")
-        table.add_column("Score", justify="right")
-        table.add_column("Ciclos", justify="right")
+        table.add_column("Resultado", no_wrap=True)
+        table.add_column("Score", justify="right", no_wrap=True)
+        table.add_column("Ciclos", justify="right", no_wrap=True)
+        table.add_column("Modelo", style="magenta")
         table.add_column("Artefato / Motivo")
 
         for item in outcomes:
@@ -492,9 +493,42 @@ def create_app(
                 item.outcome,
                 f"{item.match_score:.2f}",
                 str(item.cycles_used),
+                item.format_model_usage(),
                 detail,
             )
         console.print(table)
+
+        tracked_outcomes = [item for item in outcomes if item.llm_provider]
+        for item in tracked_outcomes:
+            parts: list[str] = []
+            if item.extract_actual_model:
+                if (
+                    item.extract_requested_model
+                    and item.extract_requested_model != item.extract_actual_model
+                ):
+                    parts.append(
+                        f"extract_job_spec={item.extract_requested_model}->"
+                        f"{item.extract_actual_model} (fallback)"
+                    )
+                else:
+                    parts.append(f"extract_job_spec={item.extract_actual_model}")
+            if item.synth_actual_model:
+                if (
+                    item.synth_requested_model
+                    and item.synth_requested_model != item.synth_actual_model
+                ):
+                    parts.append(
+                        f"synthesize_cv={item.synth_requested_model}->"
+                        f"{item.synth_actual_model} (fallback)"
+                    )
+                else:
+                    parts.append(f"synthesize_cv={item.synth_actual_model}")
+            if parts:
+                console.print(
+                    f"[dim]LLM ({escape_markup(item.slug)} | "
+                    f"{escape_markup(item.llm_provider or '')}): "
+                    f"{escape_markup(', '.join(parts))}[/dim]"
+                )
 
     @cli_app.command("queue")
     def cmd_queue(

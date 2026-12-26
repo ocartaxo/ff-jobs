@@ -1276,3 +1276,162 @@ def test_extract_job_spec_sends_candidate_profile_to_avoid_false_hard_blockers()
     assert captured_payload["candidate_verified_terms"] == ["Java"]
     assert captured_payload["candidate_profile"]["locations"] == ["Remoto (Brasil)"]
     assert "Inglês Avançado (C1)" in captured_payload["candidate_profile"]["declared_facts"]
+
+
+def test_cli_build_tracks_429_fallback_model_across_rich_report_and_sqlite(
+    tmp_path: Path,
+    shared_baseline_file: Path,
+) -> None:
+    """Oráculo Fase 1: 429 no primário -> CLI Rich, verification_report.json e SQLite
+    registram o modelo de fallback que efetivamente respondeu 200 por chamada."""
+    repo_dir = tmp_path / "fallback-repo"
+    _create_candidate_repo(repo_dir)
+
+    metrics_file = tmp_path / "business_metrics.yaml"
+    metrics_file.write_text(
+        'metrics:\n  - id: "metric:latencia-p99"\n    term: "Redução de 40% na latência p99"\n',
+        encoding="utf-8",
+    )
+    filters_file = tmp_path / "filters.yaml"
+    filters_file.write_text("min_must_have_score: 0.60\n", encoding="utf-8")
+    sources_file = tmp_path / "sources.yaml"
+    sources_file.write_text(
+        f'git_author: "maria@exemplo.com"\n'
+        f'repos:\n  - "{repo_dir.as_posix()}"\n'
+        f'business_metrics_path: "{metrics_file.as_posix()}"\n'
+        f'template_path: "{TEMPLATE_PATH.as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "data" / "jobs.db"
+    evidence_file = tmp_path / "data" / "evidence_graph.json"
+    output_dir = tmp_path / "output"
+
+    repository = JobRepository(db_file)
+    repository.upsert_new_job(
+        slug="fallback-python-role",
+        company="FallbackCorp",
+        title="Senior Python Engineer",
+        apply_url="https://fallbackcorp.test/jobs/1",
+        raw_payload={"description": "Python, FastAPI, PostgreSQL, Docker, AWS."},
+    )
+
+    runner = CliRunner()
+    env = {
+        "FF_JOBS_DB_PATH": str(db_file),
+        "FF_JOBS_FILTERS_CONFIG": str(filters_file),
+        "FF_JOBS_SOURCES_CONFIG": str(sources_file),
+        "FF_JOBS_EVIDENCE_PATH": str(evidence_file),
+        "FF_JOBS_BASELINE_PATH": str(shared_baseline_file),
+        "FF_JOBS_OUTPUT_DIR": str(output_dir),
+    }
+
+    # Indexa primeiro para construir o grafo real de evidências do repositório temporário
+    assert runner.invoke(create_app(), ["index"], env=env).exit_code == 0
+    built_graph = EvidenceGraph.model_validate_json(evidence_file.read_text(encoding="utf-8"))
+    valid_cv_json = _make_valid_cv_from_graph(built_graph).model_dump_json()
+    valid_spec_json = JobSpec(
+        hard_blockers=[],
+        must_haves=["Python", "PostgreSQL", "Docker"],
+        nice_to_haves=["AWS"],
+        detected_language="pt",
+    ).model_dump_json()
+
+    wire_calls: list[tuple[str, int]] = []
+    carbon_calls = 0
+
+    def quota_fallback_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal carbon_calls
+        # Modelo primário gemini-4-neon falha com 429 (cota esgotada)
+        if "/models/gemini-4-neon:generateContent" in request.url.path:
+            wire_calls.append(("gemini-4-neon", 429))
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "message": "Quota exceeded, limit: 0"}},
+            )
+        # Fallback 1 (gemini-4-carbon): responde 200 em extract_job_spec, depois esgota 429 no CV
+        if "/models/gemini-4-carbon:generateContent" in request.url.path:
+            carbon_calls += 1
+            if carbon_calls == 1:
+                wire_calls.append(("gemini-4-carbon", 200))
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": valid_spec_json}]}}]},
+                )
+            wire_calls.append(("gemini-4-carbon", 429))
+            return httpx.Response(
+                429,
+                json={"error": {"code": 429, "message": "PerDay quota exhausted"}},
+            )
+        # Fallback 2 (gemini-4-hydrogen): responde 200 em synthesize_cv
+        if "/models/gemini-4-hydrogen:generateContent" in request.url.path:
+            wire_calls.append(("gemini-4-hydrogen", 200))
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": valid_cv_json}]}}]},
+            )
+        raise AssertionError(f"Rota inesperada chamada no MockTransport: {request.url.path}")
+
+    def make_fallback_llm() -> StructuredHTTPLLMClient:
+        return create_llm_client_from_env(
+            environ={"GEMINI_API_KEY": "gem-oracle-key"},
+            transport=httpx.MockTransport(quota_fallback_handler),
+            sleep_fn=lambda _: None,
+        )
+
+    cli_app = create_app(llm_factory=make_fallback_llm)
+    res_build = runner.invoke(
+        cli_app,
+        ["build", "--slug", "fallback-python-role"],
+        env=env,
+    )
+    assert res_build.exit_code == 0, res_build.output
+
+    # 0. Prova de fio: neon (429) -> carbon (200 spec) -> carbon (429 cv) -> hydrogen (200 cv)
+    assert wire_calls == [
+        ("gemini-4-neon", 429),
+        ("gemini-4-carbon", 200),
+        ("gemini-4-carbon", 429),
+        ("gemini-4-hydrogen", 200),
+    ]
+
+    # 1. Prova na saída Rich do CLI
+    flat_output = " ".join(res_build.output.split())
+    assert "READY_TO_APPLY" in flat_output
+    assert "extract_job_spec=gemini-4-neon->gemini-4-carbon (fallback)" in flat_output
+    assert "synthesize_cv=gemini-4-neon->gemini-4-hydrogen (fallback)" in flat_output
+
+    # 2. Prova em verification_report.json
+    report_file = output_dir / "fallback-python-role" / "verification_report.json"
+    assert report_file.is_file()
+    report_json = json.loads(report_file.read_text(encoding="utf-8"))
+    assert report_json["passed"] is True
+    assert report_json["passed_gates"] == 5
+    llm_usage = report_json["llm_usage"]
+    assert llm_usage["provider"] == "gemini"
+    assert llm_usage["extract_job_spec"] == {
+        "stage": "extract_job_spec",
+        "provider": "gemini",
+        "requested_model": "gemini-4-neon",
+        "actual_model": "gemini-4-carbon",
+        "fallback_used": True,
+        "tried_models": ["gemini-4-neon", "gemini-4-carbon"],
+    }
+    assert llm_usage["synthesize_cv"] == {
+        "stage": "synthesize_cv",
+        "provider": "gemini",
+        "requested_model": "gemini-4-neon",
+        "actual_model": "gemini-4-hydrogen",
+        "fallback_used": True,
+        "tried_models": ["gemini-4-carbon", "gemini-4-hydrogen"],
+    }
+
+    # 3. Prova nas colunas ortogonais do SQLite jobs.db
+    persisted_job = repository.get_job("fallback-python-role")
+    assert persisted_job is not None
+    assert persisted_job.status == JobStatus.READY_TO_APPLY
+    assert persisted_job.llm_provider == "gemini"
+    assert persisted_job.extract_requested_model == "gemini-4-neon"
+    assert persisted_job.extract_actual_model == "gemini-4-carbon"
+    assert persisted_job.synth_requested_model == "gemini-4-neon"
+    assert persisted_job.synth_actual_model == "gemini-4-hydrogen"

@@ -14,11 +14,13 @@ from pydantic import ValidationError
 from ff_jobs.config import DEFAULT_OUTPUT_DIR
 from ff_jobs.db import JobRecord, JobRepository, JobStatus
 from ff_jobs.llm import (
+    LLMCallMetadata,
     LLMClient,
     LLMConfigurationError,
     LLMError,
     LLMQuotaExceededError,
     compute_synergistic_skills,
+    resolve_llm_call_metadata,
 )
 from ff_jobs.render import write_cv_tex
 from ff_jobs.schemas import CVData, CVProject, EvidenceGraph
@@ -44,6 +46,52 @@ class JobBuildOutcome:
     pdf_path: Path | None = None
     pdf_sha256: str | None = None
     reason: str | None = None
+    llm_provider: str | None = None
+    extract_requested_model: str | None = None
+    extract_actual_model: str | None = None
+    synth_requested_model: str | None = None
+    synth_actual_model: str | None = None
+
+    def format_model_usage(self) -> str:
+        """Formata o resumo de modelo requisitado vs. efetivo para exibição no CLI."""
+        if not self.llm_provider:
+            return "-"
+
+        def _fmt_pair(req: str | None, act: str | None) -> str | None:
+            if not act:
+                return None
+            if req and req != act:
+                return f"{req}->{act}"
+            return act
+
+        ext_str = _fmt_pair(self.extract_requested_model, self.extract_actual_model)
+        syn_str = _fmt_pair(self.synth_requested_model, self.synth_actual_model)
+
+        if ext_str and syn_str:
+            if ext_str == syn_str:
+                return f"{self.llm_provider}/{syn_str}"
+            return f"{self.llm_provider}: spec={ext_str} | cv={syn_str}"
+        chosen = syn_str or ext_str
+        return f"{self.llm_provider}/{chosen}" if chosen else self.llm_provider
+
+
+def _build_llm_usage_payload(
+    extract_meta: LLMCallMetadata | None,
+    synth_meta: LLMCallMetadata | None,
+) -> dict[str, Any] | None:
+    if extract_meta is None and synth_meta is None:
+        return None
+    provider = (
+        synth_meta.provider
+        if synth_meta is not None
+        else (extract_meta.provider if extract_meta is not None else None)
+    )
+    payload: dict[str, Any] = {"provider": provider}
+    if extract_meta is not None:
+        payload["extract_job_spec"] = extract_meta.to_json_dict()
+    if synth_meta is not None:
+        payload["synthesize_cv"] = synth_meta.to_json_dict()
+    return payload
 
 
 def _compose_job_payload(job: JobRecord) -> dict[str, Any]:
@@ -185,6 +233,7 @@ def process_new_job(
         )
 
     searchable_text = _extract_searchable_job_text(job, job_payload)
+    extract_meta = resolve_llm_call_metadata(llm_client, "extract_job_spec")
     decision = job_spec.evaluate_cutoff(
         evidence_graph,
         min_must_have_score=min_must_have_score,
@@ -196,7 +245,14 @@ def process_new_job(
     if not decision.approved:
         reason = "; ".join(decision.reasons)
         score = round(decision.weighted_score, 4)
-        repository.mark_dismissed(job.slug, reason=reason, match_score=score)
+        repository.mark_dismissed(
+            job.slug,
+            reason=reason,
+            match_score=score,
+            llm_provider=extract_meta.provider if extract_meta else None,
+            extract_requested_model=extract_meta.requested_model if extract_meta else None,
+            extract_actual_model=extract_meta.actual_model if extract_meta else None,
+        )
         return JobBuildOutcome(
             slug=job.slug,
             company=job.company,
@@ -206,6 +262,9 @@ def process_new_job(
             must_have_coverage=round(decision.must_have_coverage, 4),
             cycles_used=0,
             reason=reason,
+            llm_provider=extract_meta.provider if extract_meta else None,
+            extract_requested_model=extract_meta.requested_model if extract_meta else None,
+            extract_actual_model=extract_meta.actual_model if extract_meta else None,
         )
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -219,6 +278,7 @@ def process_new_job(
     gate_errors: list[str] = []
     previous_cv: CVData | None = None
     cycle_logs: list[dict[str, Any]] = []
+    synth_meta: LLMCallMetadata | None = None
     required_skills = compute_synergistic_skills(job_payload, job_spec, evidence_graph)
 
     for cycle in range(1, max_cycles + 1):
@@ -238,6 +298,9 @@ def process_new_job(
             gate_errors = [err_line]
             cycle_logs.append({"cycle": cycle, "stage": "synthesize_cv", "errors": gate_errors})
             continue
+
+        synth_meta = resolve_llm_call_metadata(llm_client, "synthesize_cv")
+        llm_usage_payload = _build_llm_usage_payload(extract_meta, synth_meta)
 
         cv_data = _hydrate_project_urls(cv_data, evidence_graph)
         previous_cv = cv_data
@@ -260,6 +323,7 @@ def process_new_job(
             output_pdf_path=pdf_path,
             report_path=report_path,
             required_skills=required_skills,
+            llm_usage=llm_usage_payload,
         )
 
         if report.passed:
@@ -267,6 +331,11 @@ def process_new_job(
             if not pdf_sha256 or not pdf_path.is_file():
                 raise RuntimeError("Invariante violado: 5/5 PASS sem PDF ou sha256 gerado.")
 
+            effective_provider = (
+                synth_meta.provider
+                if synth_meta is not None
+                else (extract_meta.provider if extract_meta is not None else None)
+            )
             score = round(decision.weighted_score, 4)
             repository.mark_ready_to_apply(
                 slug=job.slug,
@@ -274,6 +343,11 @@ def process_new_job(
                 tex_path=tex_path,
                 pdf_path=pdf_path,
                 sha256=pdf_sha256,
+                llm_provider=effective_provider,
+                extract_requested_model=extract_meta.requested_model if extract_meta else None,
+                extract_actual_model=extract_meta.actual_model if extract_meta else None,
+                synth_requested_model=synth_meta.requested_model if synth_meta else None,
+                synth_actual_model=synth_meta.actual_model if synth_meta else None,
             )
             return JobBuildOutcome(
                 slug=job.slug,
@@ -285,6 +359,11 @@ def process_new_job(
                 cycles_used=cycle,
                 pdf_path=pdf_path,
                 pdf_sha256=pdf_sha256,
+                llm_provider=effective_provider,
+                extract_requested_model=extract_meta.requested_model if extract_meta else None,
+                extract_actual_model=extract_meta.actual_model if extract_meta else None,
+                synth_requested_model=synth_meta.requested_model if synth_meta else None,
+                synth_actual_model=synth_meta.actual_model if synth_meta else None,
             )
 
         gate_errors = [
@@ -303,13 +382,26 @@ def process_new_job(
         )
         _write_json(job_dir / f"verification_cycle_{cycle}.json", report.to_json_dict())
 
+    effective_fail_provider = (
+        synth_meta.provider
+        if synth_meta is not None
+        else (extract_meta.provider if extract_meta is not None else None)
+    )
     failure_summary = "; ".join(gate_errors)[:1000] or f"Falha nos gates após {max_cycles} ciclos."
     _write_json(job_dir / "build_failure.log.json", {"slug": job.slug, "cycles": cycle_logs})
     (job_dir / "build_failure.log").write_text(
         json.dumps({"slug": job.slug, "cycles": cycle_logs}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    repository.record_build_failure(job.slug, failure_summary)
+    repository.record_build_failure(
+        job.slug,
+        failure_summary,
+        llm_provider=effective_fail_provider,
+        extract_requested_model=extract_meta.requested_model if extract_meta else None,
+        extract_actual_model=extract_meta.actual_model if extract_meta else None,
+        synth_requested_model=synth_meta.requested_model if synth_meta else None,
+        synth_actual_model=synth_meta.actual_model if synth_meta else None,
+    )
     return JobBuildOutcome(
         slug=job.slug,
         company=job.company,
@@ -319,6 +411,11 @@ def process_new_job(
         must_have_coverage=round(decision.must_have_coverage, 4),
         cycles_used=max_cycles,
         reason=failure_summary,
+        llm_provider=effective_fail_provider,
+        extract_requested_model=extract_meta.requested_model if extract_meta else None,
+        extract_actual_model=extract_meta.actual_model if extract_meta else None,
+        synth_requested_model=synth_meta.requested_model if synth_meta else None,
+        synth_actual_model=synth_meta.actual_model if synth_meta else None,
     )
 
 
