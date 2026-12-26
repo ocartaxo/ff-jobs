@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, Protocol, TypeVar, runtime_checkable
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from ff_jobs.email_client import scrub_pii
 from ff_jobs.schemas import (
@@ -29,6 +29,7 @@ from ff_jobs.schemas import (
     EvidenceGraph,
     EvidenceItem,
     JobSpec,
+    NonBlankStr,
     RawEmailEnvelope,
     StrictSchema,
     is_english_proficiency_term,
@@ -422,6 +423,20 @@ class LLMEmailClassificationOutput(StrictSchema):
     next_step: str | None = None
 
 
+class _LLMJobSpecExtraction(StrictSchema):
+    """Contrato JSON estrito de extração técnica no LLM (isolado de `salary_info`)."""
+
+    hard_blockers: list[NonBlankStr] = Field(default_factory=list)
+    must_haves: list[NonBlankStr] = Field(default_factory=list)
+    nice_to_haves: list[NonBlankStr] = Field(default_factory=list)
+    detected_language: Literal["pt", "en"] = "pt"
+
+    @field_validator("detected_language", mode="before")
+    @classmethod
+    def _normalize_language(cls, value: object) -> object:
+        return JobSpec._normalize_language(value)
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     """Protocolo limpo para extração de `JobSpec`, síntese de `CVData` e triagem de e-mail."""
@@ -517,10 +532,16 @@ def to_gemini_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
     return resolved if isinstance(resolved, dict) else raw_schema
 
 
-def _compact_job_payload(job_payload: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_job_payload(
+    job_payload: Mapping[str, Any],
+    *,
+    include_salary: bool = True,
+) -> dict[str, Any]:
     """Filtra metadados supérfluos do catálogo para reduzir consumo de input tokens."""
     compact: dict[str, Any] = {}
     for key in _RELEVANT_JOB_KEYS:
+        if not include_salary and key == "salary":
+            continue
         val = job_payload.get(key)
         if val is None or val == "" or val == [] or val == {}:
             continue
@@ -536,7 +557,18 @@ def _compact_job_payload(job_payload: Mapping[str, Any]) -> dict[str, Any]:
         compact["description"] = description.strip()
 
     if not compact:
-        return dict(job_payload)
+        fallback = dict(job_payload)
+        if not include_salary:
+            for sal_key in (
+                "salary",
+                "salary_min",
+                "salary_max",
+                "salary_currency",
+                "salary_interval",
+                "salary_info",
+            ):
+                fallback.pop(sal_key, None)
+        return fallback
     return compact
 
 
@@ -720,8 +752,8 @@ def _build_cv_synthesis_prompts(
         "8. Use o idioma indicado em job_spec.detected_language ('pt' ou 'en')."
     )
     payload: dict[str, Any] = {
-        "job": _compact_job_payload(job_payload),
-        "job_spec": job_spec.model_dump(mode="json"),
+        "job": _compact_job_payload(job_payload, include_salary=False),
+        "job_spec": job_spec.model_dump(mode="json", exclude={"salary_info"}),
         "synergistic_verified_skills": synergistic_skills,
         "evidence_graph_items": _compact_evidence_items(evidence_graph),
         "candidate_context": dict(candidate_context or {}),
@@ -1068,8 +1100,10 @@ class StructuredHTTPLLMClient:
         system_prompt: str,
         user_prompt: str,
         temperature_override: float | None = None,
+        wire_schema_cls: type[BaseModel] | None = None,
     ) -> TModel:
-        strict_schema = to_strict_json_schema(model_cls)
+        effective_schema_cls = wire_schema_cls or model_cls
+        strict_schema = to_strict_json_schema(effective_schema_cls)
         effective_temperature = (
             self.temperature if temperature_override is None else float(temperature_override)
         )
@@ -1167,7 +1201,7 @@ class StructuredHTTPLLMClient:
                 ) from exc
         elif self.provider == "claude":
             # Anthropic Messages API (/v1/messages) com Structured Outputs via output_config.format
-            claude_schema = to_strict_json_schema(model_cls)
+            claude_schema = to_strict_json_schema(effective_schema_cls)
             candidate_models = self._build_candidate_models(DEFAULT_CLAUDE_FALLBACK_MODELS)
             response = None
             tried_details = []
@@ -1261,7 +1295,7 @@ class StructuredHTTPLLMClient:
             # API nativa do Ollama (/api/chat) com Structured Outputs via campo `format`
             tried_models.append(self.model)
             actual_model = self.model
-            ollama_schema = to_gemini_json_schema(model_cls)
+            ollama_schema = to_gemini_json_schema(effective_schema_cls)
             request_body = {
                 "model": self.model,
                 "messages": [
@@ -1312,7 +1346,7 @@ class StructuredHTTPLLMClient:
                     flags=re.DOTALL,
                 )
         else:
-            gemini_schema = to_gemini_json_schema(model_cls)
+            gemini_schema = to_gemini_json_schema(effective_schema_cls)
             base_gen_config: dict[str, Any] = {
                 "responseMimeType": "application/json",
                 "responseJsonSchema": gemini_schema,
@@ -1453,6 +1487,7 @@ class StructuredHTTPLLMClient:
         result = self._call_structured(
             schema_name="job_spec",
             model_cls=JobSpec,
+            wire_schema_cls=_LLMJobSpecExtraction,
             system_prompt=sys_prompt,
             user_prompt=usr_prompt,
         )

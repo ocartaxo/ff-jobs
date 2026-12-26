@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ff_jobs.salary import format_monthly_salary_values
 from ff_jobs.schemas import (
     ApplicationStage,
     EmailCategory,
     EmailClassification,
     RawEmailEnvelope,
+    SalaryInfo,
 )
 
 
@@ -81,6 +83,23 @@ class JobRecord:
     extract_actual_model: str | None = None
     synth_requested_model: str | None = None
     synth_actual_model: str | None = None
+    salary_source: str | None = None
+    salary_country: str | None = None
+    salary_currency: str | None = None
+    salary_monthly_min: float | None = None
+    salary_monthly_max: float | None = None
+    salary_confidence: float | None = None
+    salary_rationale: str | None = None
+
+    def format_monthly_salary(self) -> str:
+        """Formata a faixa salarial mensal persistida nas colunas ortogonais do SQLite."""
+        return format_monthly_salary_values(
+            currency=self.salary_currency,
+            monthly_min=self.salary_monthly_min,
+            monthly_max=self.salary_monthly_max,
+            source=self.salary_source,
+            country=self.salary_country,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +199,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     extract_requested_model TEXT,
     extract_actual_model TEXT,
     synth_requested_model TEXT,
-    synth_actual_model TEXT
+    synth_actual_model TEXT,
+    salary_source TEXT
+        CHECK (salary_source IS NULL OR salary_source IN ('announced', 'estimated')),
+    salary_country TEXT,
+    salary_currency TEXT,
+    salary_monthly_min REAL,
+    salary_monthly_max REAL,
+    salary_confidence REAL,
+    salary_rationale TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_sync_state (
@@ -304,6 +331,13 @@ _OPTIONAL_JOB_COLUMNS: tuple[str, ...] = (
     "extract_actual_model",
     "synth_requested_model",
     "synth_actual_model",
+    "salary_source",
+    "salary_country",
+    "salary_currency",
+    "salary_monthly_min",
+    "salary_monthly_max",
+    "salary_confidence",
+    "salary_rationale",
 )
 
 
@@ -326,6 +360,13 @@ def _opt_row_str(row: sqlite3.Row, row_keys: Sequence[str], col: str) -> str | N
         return None
     val = row[col]
     return str(val) if val is not None else None
+
+
+def _opt_row_float(row: sqlite3.Row, row_keys: Sequence[str], col: str) -> float | None:
+    if col not in row_keys:
+        return None
+    val = row[col]
+    return float(val) if val is not None else None
 
 
 def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
@@ -364,6 +405,13 @@ def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
         extract_actual_model=_opt_row_str(row, row_keys, "extract_actual_model"),
         synth_requested_model=_opt_row_str(row, row_keys, "synth_requested_model"),
         synth_actual_model=_opt_row_str(row, row_keys, "synth_actual_model"),
+        salary_source=_opt_row_str(row, row_keys, "salary_source"),
+        salary_country=_opt_row_str(row, row_keys, "salary_country"),
+        salary_currency=_opt_row_str(row, row_keys, "salary_currency"),
+        salary_monthly_min=_opt_row_float(row, row_keys, "salary_monthly_min"),
+        salary_monthly_max=_opt_row_float(row, row_keys, "salary_monthly_max"),
+        salary_confidence=_opt_row_float(row, row_keys, "salary_confidence"),
+        salary_rationale=_opt_row_str(row, row_keys, "salary_rationale"),
     )
 
 
@@ -500,6 +548,21 @@ class JobRepository:
             ):
                 if llm_col not in job_columns:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {llm_col} TEXT")
+
+            if "salary_source" not in job_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE jobs
+                    ADD COLUMN salary_source TEXT
+                        CHECK (salary_source IS NULL OR salary_source IN ('announced', 'estimated'))
+                    """
+                )
+            for sal_text_col in ("salary_country", "salary_currency", "salary_rationale"):
+                if sal_text_col not in job_columns:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {sal_text_col} TEXT")
+            for sal_real_col in ("salary_monthly_min", "salary_monthly_max", "salary_confidence"):
+                if sal_real_col not in job_columns:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {sal_real_col} REAL")
 
             conn.executescript(INDEXES_SCHEMA_SQL)
 
@@ -680,6 +743,7 @@ class JobRepository:
         extract_actual_model: str | None = None,
         synth_requested_model: str | None = None,
         synth_actual_model: str | None = None,
+        salary_info: SalaryInfo | None = None,
     ) -> JobRecord:
         """Transiciona `NEW` -> `READY_TO_APPLY`, grava artefatos e limpa `last_error`."""
         now = self._now_iso()
@@ -705,6 +769,13 @@ class JobRepository:
                     extract_actual_model = COALESCE(?, extract_actual_model),
                     synth_requested_model = COALESCE(?, synth_requested_model),
                     synth_actual_model = COALESCE(?, synth_actual_model),
+                    salary_source = COALESCE(?, salary_source),
+                    salary_country = COALESCE(?, salary_country),
+                    salary_currency = COALESCE(?, salary_currency),
+                    salary_monthly_min = COALESCE(?, salary_monthly_min),
+                    salary_monthly_max = COALESCE(?, salary_monthly_max),
+                    salary_confidence = COALESCE(?, salary_confidence),
+                    salary_rationale = COALESCE(?, salary_rationale),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
@@ -719,6 +790,13 @@ class JobRepository:
                     extract_actual_model,
                     synth_requested_model,
                     synth_actual_model,
+                    salary_info.source if salary_info else None,
+                    salary_info.country if salary_info else None,
+                    salary_info.currency if salary_info else None,
+                    salary_info.monthly_min if salary_info else None,
+                    salary_info.monthly_max if salary_info else None,
+                    salary_info.confidence if salary_info else None,
+                    salary_info.rationale if salary_info else None,
                     now,
                     slug,
                 ),
@@ -735,6 +813,7 @@ class JobRepository:
         extract_actual_model: str | None = None,
         synth_requested_model: str | None = None,
         synth_actual_model: str | None = None,
+        salary_info: SalaryInfo | None = None,
     ) -> JobRecord:
         """Incrementa `attempts`, registra `last_error` e mantém a vaga em `NEW`."""
         now = self._now_iso()
@@ -756,6 +835,13 @@ class JobRepository:
                     extract_actual_model = COALESCE(?, extract_actual_model),
                     synth_requested_model = COALESCE(?, synth_requested_model),
                     synth_actual_model = COALESCE(?, synth_actual_model),
+                    salary_source = COALESCE(?, salary_source),
+                    salary_country = COALESCE(?, salary_country),
+                    salary_currency = COALESCE(?, salary_currency),
+                    salary_monthly_min = COALESCE(?, salary_monthly_min),
+                    salary_monthly_max = COALESCE(?, salary_monthly_max),
+                    salary_confidence = COALESCE(?, salary_confidence),
+                    salary_rationale = COALESCE(?, salary_rationale),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
@@ -766,6 +852,13 @@ class JobRepository:
                     extract_actual_model,
                     synth_requested_model,
                     synth_actual_model,
+                    salary_info.source if salary_info else None,
+                    salary_info.country if salary_info else None,
+                    salary_info.currency if salary_info else None,
+                    salary_info.monthly_min if salary_info else None,
+                    salary_info.monthly_max if salary_info else None,
+                    salary_info.confidence if salary_info else None,
+                    salary_info.rationale if salary_info else None,
                     now,
                     slug,
                 ),
@@ -781,6 +874,7 @@ class JobRepository:
         llm_provider: str | None = None,
         extract_requested_model: str | None = None,
         extract_actual_model: str | None = None,
+        salary_info: SalaryInfo | None = None,
     ) -> JobRecord:
         """Marca `dismissed = 1` preservando o `status` atual."""
         now = self._now_iso()
@@ -795,6 +889,13 @@ class JobRepository:
                     llm_provider = COALESCE(?, llm_provider),
                     extract_requested_model = COALESCE(?, extract_requested_model),
                     extract_actual_model = COALESCE(?, extract_actual_model),
+                    salary_source = COALESCE(?, salary_source),
+                    salary_country = COALESCE(?, salary_country),
+                    salary_currency = COALESCE(?, salary_currency),
+                    salary_monthly_min = COALESCE(?, salary_monthly_min),
+                    salary_monthly_max = COALESCE(?, salary_monthly_max),
+                    salary_confidence = COALESCE(?, salary_confidence),
+                    salary_rationale = COALESCE(?, salary_rationale),
                     updated_at = ?
                 WHERE slug = ?
                 """,
@@ -804,6 +905,13 @@ class JobRepository:
                     llm_provider,
                     extract_requested_model,
                     extract_actual_model,
+                    salary_info.source if salary_info else None,
+                    salary_info.country if salary_info else None,
+                    salary_info.currency if salary_info else None,
+                    salary_info.monthly_min if salary_info else None,
+                    salary_info.monthly_max if salary_info else None,
+                    salary_info.confidence if salary_info else None,
+                    salary_info.rationale if salary_info else None,
                     now,
                     slug,
                 ),
@@ -904,6 +1012,13 @@ class JobRepository:
                     extract_actual_model=rec.extract_actual_model,
                     synth_requested_model=rec.synth_requested_model,
                     synth_actual_model=rec.synth_actual_model,
+                    salary_source=rec.salary_source,
+                    salary_country=rec.salary_country,
+                    salary_currency=rec.salary_currency,
+                    salary_monthly_min=rec.salary_monthly_min,
+                    salary_monthly_max=rec.salary_monthly_max,
+                    salary_confidence=rec.salary_confidence,
+                    salary_rationale=rec.salary_rationale,
                     duplicate_apply_url=bool(peers),
                     duplicate_slugs=peers,
                 )

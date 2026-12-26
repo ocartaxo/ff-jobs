@@ -14,6 +14,7 @@ from ff_jobs.db import (
     JobRepository,
     JobStatus,
 )
+from ff_jobs.schemas import SalaryInfo
 from ff_jobs.verify import VerificationReport
 
 
@@ -447,3 +448,84 @@ def test_legacy_db_snapshot_migration_and_rollback_tolerance_for_model_tracking(
     )
     assert legacy_report.passed is True
     assert legacy_report.llm_usage is None
+
+
+def test_legacy_db_migration_persists_orthogonal_salary_columns(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_pre_salary.db"
+    raw_conn = sqlite3.connect(db_file)
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE jobs (
+                slug TEXT PRIMARY KEY CHECK (length(trim(slug)) > 0),
+                company TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                apply_url TEXT NOT NULL DEFAULT '',
+                rebase_url TEXT NOT NULL DEFAULT '',
+                salary TEXT,
+                hiring_models TEXT NOT NULL DEFAULT '[]',
+                published_at TEXT,
+                raw_payload TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'NEW'
+                    CHECK (status IN ('NEW', 'READY_TO_APPLY', 'APPLIED')),
+                match_score REAL,
+                cv_tex_path TEXT,
+                cv_pdf_path TEXT,
+                cv_sha256 TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                last_error TEXT,
+                dismissed INTEGER NOT NULL DEFAULT 0 CHECK (dismissed IN (0, 1)),
+                created_at TEXT NOT NULL,
+                cv_generated_at TEXT,
+                applied_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO jobs (slug, company, title, apply_url, status, created_at, updated_at)
+            VALUES (
+                'old-job', 'OldCo', 'Dev', 'https://old.test',
+                'NEW', '2026-12-20', '2026-12-20'
+            );
+            """
+        )
+    finally:
+        raw_conn.close()
+
+    # Leitura sem migração funciona via projeção NULL AS <col>
+    ro_repo = JobRepository(db_file, auto_migrate=False)
+    pre_job = ro_repo.get_job("old-job")
+    assert pre_job is not None
+    assert pre_job.salary_source is None
+    assert pre_job.format_monthly_salary() == "-"
+
+    repo = JobRepository(db_file, clock=StepClock())
+    repo.migrate()  # idempotente
+
+    sal = SalaryInfo(
+        source="announced",
+        country="DE",
+        currency="EUR",
+        monthly_min=6000.0,
+        monthly_max=7500.0,
+        original_period="yearly",
+        confidence=0.92,
+        rationale="Anunciado €72k-90k/ano ÷ 12",
+        hiring_model_context="pj",
+    )
+    ready = repo.mark_ready_to_apply(
+        "old-job",
+        0.90,
+        "output/old-job/cv.tex",
+        "output/old-job/cv.pdf",
+        "f" * 64,
+        salary_info=sal,
+    )
+    assert ready.salary_source == "announced"
+    assert ready.salary_country == "DE"
+    assert ready.salary_currency == "EUR"
+    assert ready.salary_monthly_min == pytest.approx(6000.0)
+    assert ready.salary_monthly_max == pytest.approx(7500.0)
+    assert ready.format_monthly_salary() == "EUR 6,000–7,500/mês (DE, anunciado)"
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with repo.transaction() as conn:
+            conn.execute("UPDATE jobs SET salary_source = 'bogus' WHERE slug = 'old-job'")
