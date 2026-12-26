@@ -62,6 +62,7 @@ from ff_jobs.metrics import (
 )
 from ff_jobs.pipeline import build_pending_jobs
 from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
+from ff_jobs.reevaluate import reevaluate_cutoff_jobs, retry_failed_builds
 from ff_jobs.schemas import DismissReasonCode, DismissSource, EmailCategory, EvidenceGraph
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
 
@@ -709,6 +710,175 @@ def create_app(
 
         remote_msg = " + ocultada no Rebase" if hide_remote else ""
         console.print(f"[bold green]Vaga {slug!r} descartada localmente{remote_msg}.[/bold green]")
+
+    @cli_app.command("reevaluate")
+    def cmd_reevaluate(
+        apply: Annotated[
+            bool,
+            typer.Option(
+                "--apply",
+                help="Aplica alterações no SQLite (reativa somente vagas cutoff aprovadas).",
+            ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run",
+                help="Modo seguro (padrão): exibe o diff sem alterar jobs.db.",
+            ),
+        ] = False,
+        retry_failed: Annotated[
+            bool,
+            typer.Option(
+                "--retry-failed",
+                help="Zera attempts=0 apenas de vagas build_exhausted (fluxo separado).",
+            ),
+        ] = False,
+        since_days: Annotated[
+            int | None,
+            typer.Option(
+                "--since-days",
+                min=1,
+                help="Restringe às vagas atualizadas nos últimos N dias.",
+            ),
+        ] = None,
+        slug: Annotated[
+            str | None,
+            typer.Option(
+                "--slug",
+                help="Reavalia exclusivamente um slug específico.",
+            ),
+        ] = None,
+        filters_config: Annotated[
+            Path,
+            typer.Option("--filters-config", envvar="FF_JOBS_FILTERS_CONFIG"),
+        ] = DEFAULT_FILTERS_CONFIG_PATH,
+        evidence_path: Annotated[
+            Path,
+            typer.Option("--evidence-path", envvar="FF_JOBS_EVIDENCE_PATH"),
+        ] = DEFAULT_EVIDENCE_GRAPH_PATH,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Reavalia localmente vagas `cutoff` (0 HTTP/LLM) ou reseta falhas `build_exhausted`."""
+        if apply and dry_run:
+            _print_error(
+                err_console,
+                "Erro em reevaluate",
+                "Não combine --apply com --dry-run na mesma execução.",
+            )
+            raise typer.Exit(code=1)
+
+        try:
+            repository = JobRepository(db_path)
+            if retry_failed:
+                report = retry_failed_builds(
+                    repository,
+                    since_days=since_days,
+                    slug=slug,
+                    apply=apply,
+                )
+            else:
+                filters = load_filters_config(filters_config)
+                if not evidence_path.is_file():
+                    raise FileNotFoundError(
+                        f"Grafo de evidências ausente em {evidence_path}. "
+                        "Execute 'ff-jobs index' antes de 'reevaluate'."
+                    )
+                evidence_graph = EvidenceGraph.model_validate_json(
+                    evidence_path.read_text(encoding="utf-8")
+                )
+                report = reevaluate_cutoff_jobs(
+                    repository,
+                    evidence_graph=evidence_graph,
+                    min_must_have_score=filters.min_must_have_score,
+                    hard_exclusions=filters.hard_exclusions,
+                    since_days=since_days,
+                    slug=slug,
+                    apply=apply,
+                )
+        except (FileNotFoundError, ValueError, FFJobsDBError) as exc:
+            _print_error(err_console, "Erro em reevaluate", exc)
+            raise typer.Exit(code=1) from exc
+
+        mode_banner = (
+            "[bold green]APPLY (banco atualizado)[/bold green]"
+            if not report.dry_run
+            else "[bold yellow]DRY-RUN (sem alterações no banco)[/bold yellow]"
+        )
+
+        if report.mode == "retry_failed":
+            console.print(
+                f"Reavaliação --retry-failed | {mode_banner} | "
+                f"Elegíveis: {report.evaluated_count} | Resetadas: {report.applied_count}"
+            )
+            if report.retry_candidates:
+                table = Table(title="Vagas build_exhausted Elegíveis para Retry")
+                table.add_column("Slug", style="cyan")
+                table.add_column("Empresa")
+                table.add_column("Cargo")
+                table.add_column("Tentativas", justify="right", no_wrap=True)
+                table.add_column("Ação", no_wrap=True)
+                table.add_column("Último Erro")
+                for item in report.retry_candidates:
+                    action = "attempts -> 0" if item.reset_applied else "simulado (dry-run)"
+                    table.add_row(
+                        escape_markup(item.slug),
+                        escape_markup(item.company),
+                        escape_markup(item.title),
+                        str(item.previous_attempts),
+                        action,
+                        escape_markup(item.last_error[:80]),
+                    )
+                console.print(table)
+            else:
+                console.print("[dim]Nenhuma vaga build_exhausted elegível encontrada.[/dim]")
+            return
+
+        console.print(
+            f"Reavaliação de Corte ({report.min_must_have_score:.2f}) | {mode_banner} | "
+            f"Avaliadas: {report.evaluated_count} | "
+            f"Aprovadas: {report.approved_count} | "
+            f"Permanecem reprovadas: {report.still_rejected_count} | "
+            f"Aplicadas: {report.applied_count} | "
+            f"Legadas sem job_spec ignoradas: {report.skipped_legacy_count}"
+        )
+
+        if report.candidates:
+            table = Table(title="Diff da Reavaliação Local (cutoff)")
+            table.add_column("Slug", style="cyan")
+            table.add_column("Empresa")
+            table.add_column("Transição", no_wrap=True)
+            table.add_column("Cobertura", justify="right", no_wrap=True)
+            table.add_column("must_haves Recém-Cobertos")
+            table.add_column("Faltantes")
+            for cand in report.candidates:
+                old_cov = f"{cand.old_coverage:.2f}" if cand.old_coverage is not None else "n/a"
+                cov_diff = f"{old_cov} -> {cand.new_coverage:.2f}"
+                trans_label = (
+                    f"[bold green]{cand.transition}[/bold green]"
+                    if cand.approved
+                    else f"[dim]{cand.transition}[/dim]"
+                )
+                table.add_row(
+                    escape_markup(cand.slug),
+                    escape_markup(cand.company),
+                    trans_label,
+                    cov_diff,
+                    escape_markup(", ".join(cand.newly_matched_must_haves) or "-"),
+                    escape_markup(", ".join(cand.remaining_missing_must_haves[:4]) or "-"),
+                )
+            console.print(table)
+        else:
+            console.print("[dim]Nenhuma vaga cutoff com job_spec_json elegível.[/dim]")
+
+        if report.skipped_legacy_count > 0:
+            console.print(
+                f"[yellow]Aviso:[/yellow] {report.skipped_legacy_count} vaga(s) legada(s) "
+                "sem job_spec_json foram ignoradas (não são reavaliadas localmente)."
+            )
 
     @cli_app.command("models")
     def cmd_models(
