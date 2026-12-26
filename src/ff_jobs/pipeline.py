@@ -22,7 +22,7 @@ from ff_jobs.llm import (
     compute_synergistic_skills,
     resolve_llm_call_metadata,
 )
-from ff_jobs.render import write_cv_tex
+from ff_jobs.render import enrich_cv_highlights, write_cv_tex
 from ff_jobs.salary import format_salary_info, resolve_job_salary
 from ff_jobs.schemas import CVData, CVProject, EvidenceGraph, SalaryInfo
 from ff_jobs.template_spec import DEFAULT_TEMPLATE_RELPATH
@@ -316,6 +316,11 @@ def process_new_job(
         llm_usage_payload = _build_llm_usage_payload(extract_meta, synth_meta)
 
         cv_data = _hydrate_project_urls(cv_data, evidence_graph)
+        cv_data = enrich_cv_highlights(
+            cv_data,
+            evidence_graph=evidence_graph,
+            job_keywords=[*job_spec.must_haves, *job_spec.nice_to_haves, *required_skills],
+        )
         previous_cv = cv_data
         _write_json(job_dir / "cv_data.json", cv_data.model_dump(mode="json"))
 
