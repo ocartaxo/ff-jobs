@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![LaTeX Engine](https://img.shields.io/badge/engine-LuaLaTeX-008080?logo=latex&logoColor=white)](templates/ats_optmized.tex)
 [![SQLite](https://img.shields.io/badge/state-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)](src/ff_jobs/db.py)
-[![Testes](https://img.shields.io/badge/pytest-93%20passed-2EA043?logo=pytest&logoColor=white)](tests/)
+[![Testes](https://img.shields.io/badge/pytest-107%20passed-2EA043?logo=pytest&logoColor=white)](tests/)
 [![Ruff](https://img.shields.io/badge/code%20style-ruff-D7FF64?logo=ruff&logoColor=black)](pyproject.toml)
 [![Licença](https://img.shields.io/badge/license-MIT-4B5563)](LICENSE)
 
@@ -16,7 +16,7 @@
 
 O **FF-Jobs** (`ff-jobs`) é um serviço CLI local escrito em **Python 3.12+** que automatiza a descoberta, deduplicação e triagem técnica de vagas via API REST v1 do **Rebase Jobs** e gera currículos de página única em **LaTeX/PDF** sobre um template imutável (`templates/ats_optmized.tex`). O projeto elimina dois problemas recorrentes em automações de carreira: a fragilidade de *scrapers*/automação de navegador e a alucinação de competências técnicas por LLMs, combinando **Typer + Rich**, **Pydantic v2** estrito, **httpx**, **Jinja2**, **SQLite em modo WAL**, **LuaLaTeX (TeX Live)** e inspeção binária de PDF via **PyMuPDF + Poppler**.
 
-De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evidence_graph.json`) comprovando autoria real de código (`git log --author` $\cap$ manifestos de pacotes $\cap$ imports efetivos via AST/parsers), coleta vagas respeitando a cota de `60 req/min` com *throttling* proativo, aplica um **Hard-Blocker Gate** aritmético antes de gastar *tokens* de geração e sintetiza dados estruturados (`CVData`) usando **Google Gemini** (com cadeia de *fallback* automático), **Ollama** (local ou *cloud* particular) ou provedores compatíveis com **OpenAI**. Cada documento passa por um verificador externo *fail-closed* de **5 gates** (com até `3` ciclos de autocorreção guiada por diagnóstico) e só então ingressa na fila `READY_TO_APPLY` com checklist Markdown e sincronização bidirecional de candidatura — **sem utilizar Playwright ou Selenium**.
+De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evidence_graph.json`) comprovando autoria real de código (`git log --author` $\cap$ manifestos de pacotes $\cap$ imports efetivos via AST/parsers), coleta vagas respeitando a cota de `60 req/min` com *throttling* proativo, aplica um **Hard-Blocker Gate** aritmético antes de gastar *tokens* de geração e sintetiza dados estruturados (`CVData`) usando **Google Gemini** (com cadeia de *fallback* automático), **Anthropic Claude** (Opus/Sonnet/Haiku), **Ollama** (local ou *cloud* particular) ou provedores compatíveis com **OpenAI**. Cada documento passa por um verificador externo *fail-closed* de **5 gates** (com até `3` ciclos de autocorreção guiada por diagnóstico) e só então ingressa na fila `READY_TO_APPLY` com checklist Markdown e sincronização bidirecional de candidatura — **sem utilizar Playwright ou Selenium**.
 
 ---
 
@@ -46,6 +46,7 @@ De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evid
 * **Rastreamento de Modelo LLM Efetivo em Fallback (`llm.py`, `pipeline.py`, `verify.py`, `db.py`)**: preserva `requested_model` imutável e registra `LLMCallMetadata` por etapa (`extract_job_spec` e `synthesize_cv`) indicando qual modelo respondeu `200` após *fallbacks* `429`/`404`/timeout. Persiste `llm_usage` em `verification_report.json` (com `from_json_dict` retrocompatível) e colunas ortogonais `llm_provider` e `*_requested_model`/`*_actual_model` em `jobs.db`, exibindo `<req>-><act>` na tabela e telemetria Rich de `ff-jobs build`.
 * **Normalização e Estimativa Salarial Mensal com Airgap do CV (`salary.py`, `schemas.py`, `db.py`)**: normaliza faixas anunciadas (anual, mensal, horária, diária) em moeda nativa ISO-4217 com filtro anti-benefício e, apenas na ausência de salário anunciado, estima faixa calibrada por país, senioridade, contrato (PJ vs. CLT) e especialidade. Mantém *airgap* estrito fora de `CVData`, prompts de `synthesize_cv`, `.tex` e PDF; persiste apenas em `job_spec.json` e colunas `salary_*` do SQLite e exibe em `build`, `queue` e `output/fila.md`.
 * **Destaques Tipográficos Ancorados com Orçamento Bold (`render.py`, `pipeline.py`)**: `enrich_cv_highlights` e `render_highlighted_text` destacam métricas de impacto e keywords presentes no `EvidenceGraph` com fronteira léxica segura sem receber LaTeX do LLM, respeitando tetos explícitos (`<= 32%` por bloco, `<= 25%` na prosa global e limites de spans por resumo/bullet/projeto) para manter legibilidade e página única A4 em `NotoSans-Bold`.
+* **Auditoria Estruturada de Descartes, Relatório `rejected` e Reavaliação Local (`db.py`, `rejected.py`, `reevaluate.py`)**: migração idempotente adiciona `dismiss_source`, `dismiss_reason_code`, `cutoff_details_json` e `job_spec_json` em `jobs` sem alterar o `CHECK` de `status`, preservando `build_exhausted` (`dismissed=0`, `attempts >= 3`) e protegendo decisões `manual`/`remote`. `ff-jobs rejected` agrega causas, *near-misses* (com guarda IEEE-754 e faixa salarial) e ranking de `must_haves` ausentes distinguindo *gap potencial de indexação/sinônimo* de *gap real de portfólio* (política anti-alucinação). `ff-jobs reevaluate` reexecuta `evaluate_cutoff` puramente em memória (**0 chamadas HTTP e 0 tokens**, `--dry-run` padrão, `--apply` seletivo e `--retry-failed` isolado).
 * **Máquina de Estados SQLite WAL com Isolamento de Falhas Sistêmicas (`db.py`, `pipeline.py`)**: persistência local com `PRAGMA journal_mode = WAL`, `foreign_keys = ON` e `busy_timeout = 5000`. A coluna `status` aceita exclusivamente `'NEW'`, `'READY_TO_APPLY'` e `'APPLIED'` via `CHECK` SQL; retentativas (`attempts < 3`), diagnósticos (`last_error`) e descartes (`dismissed IN (0, 1)`) residem em colunas ortogonais. Falhas globais de credencial ou esgotamento de cota (`LLMConfigurationError`, `LLMQuotaExceededError`) abortam *fail-fast* sem incrementar `attempts`, preservando a fila `NEW`.
 * **Cliente REST Rebase Jobs com Throttling Proativo e Proteção de Contrato (`rebase.py`)**: controla a janela de `60 req/min` desacelerando preventivamente quando `X-RateLimit-Remaining <= 2`, honra `Retry-After` (numérico ou data HTTP RFC 2822) em respostas `429` (`max_retries_429 = 3`), pré-valida até `10` *slugs* de *skills*, níveis e modelos contra o cache em memória de `GET /api/v1/meta`, sinaliza `apply_url` duplicadas na fila e remove incondicionalmente o campo proibido `versao_do_cv` na camada de serialização HTTP.
 
@@ -188,11 +189,13 @@ stateDiagram-v2
 | :--- | :--- | :--- | :---: |
 | `ff-jobs --version` | `-V`, `--version` | Exibe a versão instalada do pacote (`ff-jobs 0.1.0`) via *callback* `is_eager=True` e encerra com código `0`. | ✅ Completo |
 | `ff-jobs index` | `--force`, `--sources-config`, `--evidence-path` | Constrói ou reutiliza `data/evidence_graph.json` por hash dos `HEAD`s Git + `sha256` de métricas; contabiliza itens `code_authored` e `declared_metric`. | ✅ Completo |
-| `ff-jobs fetch` | `--max-pages` (`1..50`), `--filters-config`, `--db-path` | Cruza `GET /api/v1/eu/vagas` (sincronizando `APPLIED` e pulando `encerrada`/`oculta`) com `GET /api/v1/agent/jobs` sem regredir estados locais. | ✅ Completo |
-| `ff-jobs build` | `--limit` (`5`), `--slug`, `--provider`, `--model`, `--llm-base-url`, `--sources-config`, `--filters-config`, `--db-path`, `--evidence-path`, `--baseline-path`, `--output-dir` | Executa `extract_job_spec` $\to$ Hard-Blocker Gate $\to$ até `3` ciclos de `synthesize_cv` + `enrich_cv_highlights` + `render` + `verify_cv` (5 gates), exibe modelo requisitado vs. efetivo e faixa salarial mensal na tabela `rich`. | ✅ Completo |
+| `ff-jobs fetch` | `--max-pages` (`1..50`), `--filters-config`, `--db-path` | Cruza `GET /api/v1/eu/vagas` (sincronizando `APPLIED` e marcando vagas locais `NEW` `encerrada`/`oculta` como `remote_closed`) com `GET /api/v1/agent/jobs` sem regredir estados locais nem sobrescrever `manual`. | ✅ Completo |
+| `ff-jobs build` | `--limit` (`5`), `--slug`, `--provider`, `--model`, `--llm-base-url`, `--llm-timeout`, `--sources-config`, `--filters-config`, `--db-path`, `--evidence-path`, `--baseline-path`, `--output-dir` | Executa `extract_job_spec` $\to$ Hard-Blocker Gate $\to$ até `3` ciclos de `synthesize_cv` + `enrich_cv_highlights` + `render` + `verify_cv` (5 gates), exibe modelo requisitado vs. efetivo e faixa salarial mensal na tabela `rich` e persiste `job_spec_json`/`cutoff_details_json` mesmo em `approved=False`. | ✅ Completo |
 | `ff-jobs queue` | `--export <arquivo.md>`, `--db-path` | Lista vagas `READY_TO_APPLY` (`dismissed = 0`) por `match_score DESC`, exibe faixa salarial mensal (`announced`/`estimated`), alerta `apply_url` duplicadas e exporta checklist Markdown (`- [ ]`). | ✅ Completo |
 | `ff-jobs mark-applied` | `<slug>`, `--no-sync`, `--allow-from-new`, `--db-path` | Transiciona vaga para `APPLIED` no SQLite e envia `PUT /api/v1/eu/vagas/{slug}` (`etapa="aplicada"`, `vez="empresa"`, nota com `score` e `cv_sha256`). | ✅ Completo |
-| `ff-jobs dismiss` | `<slug>`, `--hide-remote`, `--reason`, `--db-path` | Marca `dismissed = 1` preservando `status` no SQLite; com `--hide-remote`, oculta a vaga na conta Rebase (`PUT /api/v1/eu/ocultas/{slug}`). | ✅ Completo |
+| `ff-jobs dismiss` | `<slug>`, `--hide-remote`, `--reason`, `--db-path` | Marca `dismissed = 1` com `dismiss_source='manual'`/`dismiss_reason_code='manual'` preservando `status` no SQLite; com `--hide-remote`, oculta a vaga na conta Rebase (`PUT /api/v1/eu/ocultas/{slug}`). | ✅ Completo |
+| `ff-jobs rejected` | `--source`, `--reason`, `--since-days`, `--near-miss-delta` (`0.15`), `--limit` (`20`), `--export <arquivo.md\|.json>`, `--json`, `--evidence-path`, `--sources-config`, `--db-path` | Relatório determinístico (0 HTTP/LLM) separando `cutoff`, `build_exhausted`, `manual`, `remote` e legados; lista *near-misses* com faixa salarial e ranking de `must_haves` ausentes com sinalização anti-alucinação (*indexação/sinônimo* vs. *portfólio*). | ✅ Completo |
+| `ff-jobs reevaluate` | `--dry-run` (padrão), `--apply`, `--retry-failed`, `--since-days`, `--slug`, `--filters-config`, `--evidence-path`, `--db-path` | Reavalia localmente em memória (0 HTTP/LLM) vagas `dismiss_source='cutoff'` contra `EvidenceGraph` e `filters.yaml` atuais; nunca reativa `manual`, `remote`, `READY_TO_APPLY` ou `APPLIED`. `--retry-failed` reseta apenas `build_exhausted`. | ✅ Completo |
 | `ff-jobs models` | `--provider`, `--llm-base-url` | Lista modelos suportados (**Gemini**, **Claude** Opus/Sonnet e **OpenAI** GPT-6/5/4.1) ou consulta `GET /api/tags` no **Ollama** (`--provider ollama`). | ✅ Completo |
 | `ff-jobs inbox-sync` | `--since-days`, `--limit`, `--dry-run`, `--sync-rebase`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Lê e-mails via IMAP estritamente *read-only* (`EXAMINE` + `BODY.PEEK[]`), sanitiza PII, classifica (Tier 1 determinístico + Tier 2 LLM *grounded*), reconcilia por thread, projeta `jobs.stage` e sincroniza etapas no Rebase somente com `--sync-rebase`. | ✅ Completo |
 | `ff-jobs inbox-replay` | `--reclassify`, `--version-suffix`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Recalcula deterministicamente reconciliações por thread e projeções `jobs.stage` a partir do Event Store local (`email_messages` + `email_classifications`), emitindo `state_sha256`. | ✅ Completo |
@@ -210,7 +213,7 @@ stateDiagram-v2
 | **Rebase Jobs** | `GET /api/v1/agent/jobs` | Coleta anúncios completos (`esconder_ocultas=true`, teto de `10` *skills*, omissão de parâmetros vazios e *throttling* em `X-RateLimit-Remaining <= 2`). | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/vagas/{slug}` | Registra candidatura externa (`etapa="aplicada"`, `vez="empresa"`) com filtro em nível de transporte que bloqueia a chave proibida `versao_do_cv`. | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/ocultas/{slug}` | Oculta vaga descartada no catálogo remoto quando acionado `ff-jobs dismiss <slug> --hide-remote`. | ✅ Completo |
-| **Google Gemini** | `POST /models/{model}:generateContent` | Síntese estruturada via `responseJsonSchema` (`$defs` *inline*), descarte de partes `thought` e *fallback* automático entre `5` modelos Gemini/Gemma. | ✅ Completo |
+| **Google Gemini** | `POST /models/{model}:generateContent` | Síntese estruturada via `responseJsonSchema` (`$defs` *inline*), descarte de partes `thought` e *fallback* automático entre `7` modelos Gemini/Gemma. | ✅ Completo |
 | **Anthropic Claude** | `POST /v1/messages` | Síntese estruturada via `output_config.format` (`json_schema`), suporte a **Opus** (`claude-opus-5-6`/`5-5`), **Sonnet** (`claude-sonnet-5-6`/`5-5`) e **Haiku**, filtro de blocos `thinking` e *fallback* em `404`/`429`/`529`/timeout. | ✅ Completo |
 | **Ollama** | `POST /api/chat` e `GET /api/tags` | Inferência soberana local ou *cloud* privada (`stream: false`, schema em `format`, limpeza de `<think>...</think>`, `Bearer` opcional e *timeout* `180s`). | ✅ Completo |
 | **OpenAI-Compat** | `POST /chat/completions` | Síntese estruturada com `response_format.json_schema` (`strict: true`), catálogo **GPT-6** (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`), **GPT-5** (`gpt-5.4`, `gpt-5`), **GPT-4.1** e `gpt-4o-mini` com *fallback* automático. | ✅ Completo |
@@ -234,11 +237,11 @@ ff-jobs/
 ├── .agents/                 # Exemplo de configuração MCP para assistentes locais
 ├── config/                  # Templates YAML rastreados (*.example.yaml) e configs locais ignoradas
 ├── data/                    # Estado local em runtime: jobs.db, evidence_graph.json e baseline.json
-├── docs/adr/                # 11 Architecture Decision Records (ADR-0001 a ADR-0011)
+├── docs/adr/                # 14 Architecture Decision Records (ADR-0001 a ADR-0014)
 ├── output/                  # Artefatos auditáveis gerados por vaga aprovada e fila exportada
-├── src/ff_jobs/             # Código-fonte principal do pacote Python 3.12+ (16 módulos)
+├── src/ff_jobs/             # Código-fonte principal do pacote Python 3.12+ (18 módulos)
 ├── templates/               # Template LuaLaTeX imutável e somente-leitura (ats_optmized.tex)
-├── tests/                   # Suíte automatizada pytest (93 testes em 13 módulos + golden harnesses)
+├── tests/                   # Suíte automatizada pytest (107 testes em 15 módulos + golden harnesses)
 ├── LICENSE                  # Licença MIT
 ├── poetry.lock              # Lockfile reprodutível de dependências gerenciado pelo Poetry
 ├── poetry.toml              # Configuração local do Poetry (virtualenvs.in-project = true)
@@ -254,6 +257,7 @@ ff-jobs/
 │   └── mcp_config.json.example                                    # Exemplo de conexão MCP do Rebase Jobs
 ├── config/
 │   ├── business_metrics.example.yaml                              # Modelo de contatos, formação, cargos e métricas declaradas
+│   ├── email.example.yaml                                         # Modelo de configuração IMAP read-only e domínios ATS
 │   ├── filters.example.yaml                                       # Modelo de stack alvo (<= 10 skills), níveis, modelos e corte
 │   └── sources.example.yaml                                       # Modelo de git_author, lista de repositórios e template_path
 ├── docs/
@@ -268,11 +272,14 @@ ff-jobs/
 │       ├── 0008-rastreador-de-candidaturas-por-email-event-sourcing-e-classificacao-hibrida.md
 │       ├── 0009-rastreamento-de-modelo-llm-efetivo-em-fallback-relatorio-e-sqlite.md
 │       ├── 0010-normalizacao-e-estimativa-de-faixa-salarial-mensal-com-isolamento-do-cv.md
-│       └── 0011-destaque-tipografico-ancorado-de-keywords-e-metricas-com-orcamento-bold.md
+│       ├── 0011-destaque-tipografico-ancorado-de-keywords-e-metricas-com-orcamento-bold.md
+│       ├── 0012-auditoria-estruturada-de-descartes-e-diagnostico-do-cutoff-em-sqlite.md
+│       ├── 0013-relatorio-analitico-de-vagas-ignoradas-near-misses-e-politica-anti-alucinacao.md
+│       └── 0014-reavaliacao-local-deterministica-do-cutoff-e-protecao-de-decisao-humana.md
 ├── src/
 │   └── ff_jobs/
 │       ├── __init__.py                                            # Versão canônica do pacote (__version__ = "0.1.0")
-│       ├── cli.py                                                 # Fábrica Typer injetável (create_app) e 12 subcomandos Rich
+│       ├── cli.py                                                 # Fábrica Typer injetável (create_app) e 13 subcomandos Rich
 │       ├── config.py                                              # Schemas FiltersConfig/SourcesConfig/EmailConfig e loaders YAML
 │       ├── db.py                                                  # JobRepository SQLite WAL, migração ortogonal e event store
 │       ├── email_client.py                                        # Conector IMAP read-only, parser RFC 5322/.ics e scrubber PII
@@ -282,6 +289,8 @@ ff-jobs/
 │       ├── metrics.py                                             # Métricas deduplicadas do funil por application_key
 │       ├── pipeline.py                                            # Orquestrador process_new_job (Hard-Blocker + <= 3 ciclos)
 │       ├── rebase.py                                              # RebaseClient REST v1, rate limit proativo e erros tipados
+│       ├── reevaluate.py                                          # Reavaliação local offline do cutoff e --retry-failed
+│       ├── rejected.py                                            # Agregador determinístico de descartes, near-misses e gaps
 │       ├── render.py                                              # Escape TeX, Jinja2 LaTeX-safe e destaques com orçamento bold
 │       ├── salary.py                                              # Normalização mensal ISO-4217 e estimativa em 2 camadas
 │       ├── schemas.py                                             # Modelos Pydantic v2 StrictSchema (JobSpec, CVData, SalaryInfo)
@@ -293,16 +302,18 @@ ff-jobs/
 │   ├── fixtures/
 │   │   ├── eml_golden/                                            # 18 fixtures .eml anonimizados do rastreador de e-mail
 │   │   └── salary_golden/                                         # 17 fixtures JSON multi-moeda/periodicidade salarial
-│   ├── test_cli.py                                                # 9 testes E2E da CLI, fallback Gemini/Claude/Ollama e tracking
-│   ├── test_db.py                                                 # 11 testes de SQLite WAL, migrações llm_*/salary_* e CHECKs
+│   ├── test_cli.py                                                # 10 testes E2E da CLI, fallback, tracking e remote_closed
+│   ├── test_db.py                                                 # 15 testes de SQLite WAL, migrações e auditoria de descartes
 │   ├── test_email_cli.py                                          # 2 testes da CLI de inbox-sync, inbox-replay, stats e events
 │   ├── test_email_client.py                                       # 6 testes IMAP read-only, parser RFC 5322/.ics e scrubber PII
 │   ├── test_email_db.py                                           # 5 testes do event store de e-mails e migração ortogonal
 │   ├── test_email_tracker.py                                      # 9 testes de classificação híbrida, threads e replay comutativo
 │   ├── test_evidence_and_schemas.py                               # 8 testes de prova de autoria Git, cache SHA e schemas estritos
 │   ├── test_golden_eval.py                                        # 3 testes do golden harness .eml (recall/precisão/FPR/PII)
-│   ├── test_integration_e2e.py                                    # 1 teste E2E cruzado (Fases 1..3 + snapshot legado jobs.db)
+│   ├── test_integration_e2e.py                                    # 2 testes E2E cruzados (ciclo anterior + calibração completa)
 │   ├── test_rebase.py                                             # 9 testes HTTP MockTransport (401/403/422/429 e sem versao_do_cv)
+│   ├── test_reevaluate.py                                         # 3 testes oráculo 0 HTTP/0 tokens, dry-run/apply e retry-failed
+│   ├── test_rejected.py                                           # 5 testes oráculo de categorias, gaps, IEEE-754 e export
 │   ├── test_render_verify.py                                      # 9 testes LuaLaTeX real, gates e orçamento de destaques bold
 │   ├── test_salary_golden.py                                      # 19 testes (17 golden fixtures + prêmio PJ/CLT + airgap CV)
 │   └── test_template_spec.py                                      # 2 testes de inspeção read-only e invariante preamble + body
@@ -360,7 +371,7 @@ poetry run ff-jobs --version
 # Executa o linter Ruff (regras E, F, I, UP, B; line-length = 100)
 .venv/bin/ruff check src tests
 
-# Executa os 93 testes automatizados (inclui compilação LuaLaTeX real e golden harnesses)
+# Executa os 107 testes automatizados (inclui compilação LuaLaTeX real e golden harnesses)
 .venv/bin/pytest -v
 
 # Audita o invariante de imutabilidade estrita do diretório templates/
@@ -769,16 +780,18 @@ Todo PDF promovido para `READY_TO_APPLY` é acompanhado por um relatório JSON d
 
 * **Rastreabilidade de Retentativas (`output/<slug>/`)**: quando um ciclo falha em qualquer gate, o pipeline grava `verification_cycle_<1..3>.json` com os erros exatos enviados de volta ao LLM. Caso os `3` ciclos se esgotem sem `5/5 PASS`, nenhum PDF inválido é promovido, `build_failure.log` e `build_failure.log.json` consolidam o histórico completo e `jobs.attempts` é incrementado em `data/jobs.db` (bloqueando novas tentativas automáticas ao atingir `max_attempts = 3`).
 * **Auditoria Remota na Sincronização**: `ff-jobs mark-applied <slug>` anexa automaticamente a nota `"Aplicada via ff-jobs | score=<match_score> | cv_sha256=<hash>"` na ficha da vaga no Rebase Jobs, permitindo rastrear qual versão binária exata do currículo foi enviada.
-* **Suíte Automatizada (`93` testes em `13` módulos + `2` golden harnesses)**:
+* **Suíte Automatizada (`107` testes em `15` módulos + `2` golden harnesses)**:
   * `tests/test_template_spec.py` (`2` testes): inspeção *read-only*, detecção de `-lualatex` e invariante algébrico `preamble + body == tex_source`;
-  * `tests/test_db.py` (`11` testes): migração idempotente (incluindo colunas `llm_*` e `salary_*`), bloqueio SQL via `CHECK`, máquina de estados, não-regressão e `apply_url` duplicada;
+  * `tests/test_db.py` (`15` testes): migração idempotente (incluindo colunas `llm_*`, `salary_*` e auditoria de descartes), snapshot real de `data/jobs.db`, `build_exhausted`, precedência de `CutoffDecision`, bloqueio SQL via `CHECK` e `apply_url` duplicada;
   * `tests/test_rebase.py` (`9` testes): paginação, *throttling* proativo, `Retry-After` em `429`, erros `401`/`403`/`422`, teto de `10` *skills* e bloqueio de `versao_do_cv`;
   * `tests/test_evidence_and_schemas.py` (`8` testes): repositórios Git temporários multi-linguagem, descarte de dependências não importadas ou só em `README.md`, expansão de `~` e cache por SHA;
   * `tests/test_render_verify.py` (`9` testes): compilação LuaLaTeX real `5/5 PASS`, rejeição *fail-closed* de gates e validação de destaques ancorados com orçamento `NotoSans-Bold`;
-  * `tests/test_cli.py` (`9` testes): fluxo E2E completo da CLI, exaustão de `3` ciclos, transporte OpenAI/Gemini/Claude/Ollama e rastreamento de *fallback* `429` no Rich, relatório e SQLite;
+  * `tests/test_cli.py` (`10` testes): fluxo E2E completo da CLI, exaustão de `3` ciclos, transporte OpenAI/Gemini/Claude/Ollama, rastreamento de *fallback* `429` e fechamento remoto `remote_closed` no `fetch`;
+  * `tests/test_rejected.py` (`5` testes): categorias `cutoff`/`build_exhausted`/`manual`/`remote` + legados, ranking de `must_haves` ausentes com política anti-alucinação, borda IEEE-754 de *near-misses*, exportação determinística `.md`/`.json` e leitura de snapshot real;
+  * `tests/test_reevaluate.py` (`3` testes): oráculo **0 HTTP / 0 tokens**, `--dry-run` vs. `--apply`, proteção absoluta de `manual`/`remote`/`READY_TO_APPLY`/`APPLIED`, fluxo isolado `--retry-failed` e defesa em profundidade no SQLite;
   * `tests/test_email_client.py` (`6`), `tests/test_email_db.py` (`5`), `tests/test_email_tracker.py` (`9`), `tests/test_email_cli.py` (`2`) e `tests/test_golden_eval.py` (`3` sobre `18` fixtures `.eml`): ingestão IMAP *read-only*, scrubber PII, replay comutativo e métricas de funil;
   * `tests/test_salary_golden.py` (`19` testes: `17` golden fixtures multi-moeda/periodicidade + prêmio PJ/CLT + *airgap* fora do CV/PDF);
-  * `tests/test_integration_e2e.py` (`1` teste): interação cruzada das Fases 1..3 sobre *snapshot* legado de `jobs.db` (`PRAGMA integrity_check == ok`), *fallback* `429`, *airgap* salarial e orçamento bold com LuaLaTeX real.
+  * `tests/test_integration_e2e.py` (`2` testes): interação cruzada de rastreamento/salário/bold e ciclo completo de calibração (`index -> build (cutoff) -> rejected -> index (Go) -> reevaluate --dry-run/--apply -> build 5/5 PASS`) sobre *snapshot* legado de `jobs.db`.
 
 ---
 
@@ -876,6 +889,9 @@ Todas as decisões estruturais e *trade-offs* de engenharia do projeto estão do
 * [ADR-0009: Rastreamento de Modelo LLM Efetivo em Fallback, Relatório e SQLite](docs/adr/0009-rastreamento-de-modelo-llm-efetivo-em-fallback-relatorio-e-sqlite.md)
 * [ADR-0010: Normalização e Estimativa de Faixa Salarial Mensal com Isolamento do CV](docs/adr/0010-normalizacao-e-estimativa-de-faixa-salarial-mensal-com-isolamento-do-cv.md)
 * [ADR-0011: Destaque Tipográfico Ancorado de Keywords e Métricas com Orçamento Bold](docs/adr/0011-destaque-tipografico-ancorado-de-keywords-e-metricas-com-orcamento-bold.md)
+* [ADR-0012: Auditoria Estruturada de Descartes e Diagnóstico do Cutoff em SQLite](docs/adr/0012-auditoria-estruturada-de-descartes-e-diagnostico-do-cutoff-em-sqlite.md)
+* [ADR-0013: Relatório Analítico de Vagas Ignoradas, Near-Misses e Política Anti-Alucinação](docs/adr/0013-relatorio-analitico-de-vagas-ignoradas-near-misses-e-politica-anti-alucinacao.md)
+* [ADR-0014: Reavaliação Local Determinística do Cutoff e Proteção de Decisão Humana](docs/adr/0014-reavaliacao-local-deterministica-do-cutoff-e-protecao-de-decisao-humana.md)
 
 ### Roteiros Operacionais e Referências Internas
 
