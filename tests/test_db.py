@@ -14,6 +14,7 @@ from ff_jobs.db import (
     JobRepository,
     JobStatus,
 )
+from ff_jobs.verify import VerificationReport
 
 
 class StepClock:
@@ -325,3 +326,124 @@ def test_in_memory_repository_support() -> None:
         assert job.status == JobStatus.NEW
     finally:
         mem_repo.close()
+
+
+def test_legacy_db_snapshot_migration_and_rollback_tolerance_for_model_tracking(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "legacy_v0_1_0.db"
+    raw_conn = sqlite3.connect(db_file)
+    try:
+        raw_conn.executescript(
+            """
+            CREATE TABLE jobs (
+                slug TEXT PRIMARY KEY CHECK (length(trim(slug)) > 0),
+                company TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                apply_url TEXT NOT NULL DEFAULT '',
+                rebase_url TEXT NOT NULL DEFAULT '',
+                salary TEXT,
+                hiring_models TEXT NOT NULL DEFAULT '[]',
+                published_at TEXT,
+                raw_payload TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'NEW'
+                    CHECK (status IN ('NEW', 'READY_TO_APPLY', 'APPLIED')),
+                match_score REAL,
+                cv_tex_path TEXT,
+                cv_pdf_path TEXT,
+                cv_sha256 TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                last_error TEXT,
+                dismissed INTEGER NOT NULL DEFAULT 0 CHECK (dismissed IN (0, 1)),
+                created_at TEXT NOT NULL,
+                cv_generated_at TEXT,
+                applied_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO jobs (
+                slug, company, title, apply_url, status, match_score,
+                cv_tex_path, cv_pdf_path, cv_sha256, created_at, updated_at
+            ) VALUES (
+                'legacy-ready-job', 'LegacyCo', 'Senior Backend',
+                'https://legacy.test/1', 'READY_TO_APPLY', 0.91,
+                'output/legacy/cv.tex', 'output/legacy/cv.pdf',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                '2026-12-20T10:00:00+00:00', '2026-12-20T10:05:00+00:00'
+            );
+            """
+        )
+    finally:
+        raw_conn.close()
+
+    # 1. Leitura sem auto_migrate (simula acesso somente-leitura sobre DB legado não migrado)
+    ro_repo = JobRepository(db_file, auto_migrate=False)
+    pre_mig = ro_repo.get_job("legacy-ready-job")
+    assert pre_mig is not None
+    assert pre_mig.status == JobStatus.READY_TO_APPLY
+    assert pre_mig.llm_provider is None
+    assert pre_mig.extract_actual_model is None
+    assert pre_mig.synth_actual_model is None
+
+    # 2. Migração idempotente (2x) preserva dados legados e CHECK de status
+    migrated_repo = JobRepository(db_file, clock=StepClock())
+    migrated_repo.migrate()
+
+    with migrated_repo.transaction() as conn:
+        integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        assert integrity == "ok"
+        cols = {
+            str(r["name"]) for r in conn.execute("PRAGMA table_info('jobs');").fetchall()
+        }
+        assert {
+            "llm_provider",
+            "extract_requested_model",
+            "extract_actual_model",
+            "synth_requested_model",
+            "synth_actual_model",
+        } <= cols
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE jobs SET status = 'INVALID' WHERE slug = 'legacy-ready-job'")
+
+        # 3. Tolerância a rollback: coluna futura desconhecida não quebra SELECT/INSERT/UPDATE
+        conn.execute("ALTER TABLE jobs ADD COLUMN future_rollback_col TEXT DEFAULT 'v99'")
+
+    legacy_after = migrated_repo.get_job("legacy-ready-job")
+    assert legacy_after is not None
+    assert legacy_after.match_score == pytest.approx(0.91)
+    assert legacy_after.llm_provider is None
+
+    assert migrated_repo.upsert_new_job("new-tracked", "Acme", "Staff Eng", "https://acme.test/9")
+    tracked_ready = migrated_repo.mark_ready_to_apply(
+        "new-tracked",
+        0.95,
+        "output/new-tracked/cv.tex",
+        "output/new-tracked/cv.pdf",
+        "b" * 64,
+        llm_provider="gemini",
+        extract_requested_model="gemini-4-neon",
+        extract_actual_model="gemini-4-carbon",
+        synth_requested_model="gemini-4-neon",
+        synth_actual_model="gemini-4-carbon",
+    )
+    assert tracked_ready.llm_provider == "gemini"
+    assert tracked_ready.extract_requested_model == "gemini-4-neon"
+    assert tracked_ready.extract_actual_model == "gemini-4-carbon"
+    assert tracked_ready.synth_requested_model == "gemini-4-neon"
+    assert tracked_ready.synth_actual_model == "gemini-4-carbon"
+
+    queue_items = {item.slug: item for item in migrated_repo.list_ready_queue()}
+    assert queue_items["new-tracked"].synth_actual_model == "gemini-4-carbon"
+    assert queue_items["legacy-ready-job"].synth_actual_model is None
+
+    # 4. Leitura retrocompatível de verification_report.json legado (sem chave llm_usage)
+    legacy_report = VerificationReport.from_json_dict(
+        {
+            "passed": True,
+            "passed_gates": 5,
+            "total_gates": 5,
+            "sha256": {"cv_pdf": "c" * 64},
+            "gates": [{"gate": 1, "name": "Grounding & Comprimento", "passed": True, "errors": []}],
+        }
+    )
+    assert legacy_report.passed is True
+    assert legacy_report.llm_usage is None

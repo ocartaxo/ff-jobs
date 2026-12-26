@@ -76,6 +76,11 @@ class JobRecord:
     updated_at: str
     stage: ApplicationStage | None = None
     stage_updated_at: str | None = None
+    llm_provider: str | None = None
+    extract_requested_model: str | None = None
+    extract_actual_model: str | None = None
+    synth_requested_model: str | None = None
+    synth_actual_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +175,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at TEXT NOT NULL,
     stage TEXT
         CHECK (stage IS NULL OR stage IN ({_APPLICATION_STAGES_SQL})),
-    stage_updated_at TEXT
+    stage_updated_at TEXT,
+    llm_provider TEXT,
+    extract_requested_model TEXT,
+    extract_actual_model TEXT,
+    synth_requested_model TEXT,
+    synth_actual_model TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_sync_state (
@@ -262,13 +272,67 @@ CREATE INDEX IF NOT EXISTS idx_email_classifications_needs_review
 # Mantido por compatibilidade com referências externas ao DDL completo.
 SCHEMA_SQL = f"{TABLES_SCHEMA_SQL}\n{INDEXES_SCHEMA_SQL}"
 
+_BASE_JOB_COLUMNS: tuple[str, ...] = (
+    "slug",
+    "company",
+    "title",
+    "apply_url",
+    "rebase_url",
+    "salary",
+    "hiring_models",
+    "published_at",
+    "raw_payload",
+    "status",
+    "match_score",
+    "cv_tex_path",
+    "cv_pdf_path",
+    "cv_sha256",
+    "attempts",
+    "last_error",
+    "dismissed",
+    "created_at",
+    "cv_generated_at",
+    "applied_at",
+    "updated_at",
+)
+
+_OPTIONAL_JOB_COLUMNS: tuple[str, ...] = (
+    "stage",
+    "stage_updated_at",
+    "llm_provider",
+    "extract_requested_model",
+    "extract_actual_model",
+    "synth_requested_model",
+    "synth_actual_model",
+)
+
+
+def _jobs_select_sql(conn: sqlite3.Connection) -> str:
+    """Projeta colunas nomeadas de `jobs`, tolerando DBs legados sem migração e rollbacks."""
+    existing = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info('jobs');").fetchall()
+    }
+    projected: list[str] = list(_BASE_JOB_COLUMNS)
+    for col in _OPTIONAL_JOB_COLUMNS:
+        if col in existing:
+            projected.append(col)
+        else:
+            projected.append(f"NULL AS {col}")
+    return ", ".join(projected)
+
+
+def _opt_row_str(row: sqlite3.Row, row_keys: Sequence[str], col: str) -> str | None:
+    if col not in row_keys:
+        return None
+    val = row[col]
+    return str(val) if val is not None else None
+
 
 def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
     raw_models = json.loads(row["hiring_models"]) if row["hiring_models"] else []
     raw_payload = json.loads(row["raw_payload"]) if row["raw_payload"] else {}
     row_keys = row.keys()
-    raw_stage = row["stage"] if "stage" in row_keys else None
-    raw_stage_updated_at = row["stage_updated_at"] if "stage_updated_at" in row_keys else None
+    raw_stage = _opt_row_str(row, row_keys, "stage")
     return JobRecord(
         slug=str(row["slug"]),
         company=str(row["company"]),
@@ -293,10 +357,13 @@ def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
         ),
         applied_at=str(row["applied_at"]) if row["applied_at"] is not None else None,
         updated_at=str(row["updated_at"]),
-        stage=ApplicationStage(str(raw_stage)) if raw_stage is not None else None,
-        stage_updated_at=(
-            str(raw_stage_updated_at) if raw_stage_updated_at is not None else None
-        ),
+        stage=ApplicationStage(raw_stage) if raw_stage is not None else None,
+        stage_updated_at=_opt_row_str(row, row_keys, "stage_updated_at"),
+        llm_provider=_opt_row_str(row, row_keys, "llm_provider"),
+        extract_requested_model=_opt_row_str(row, row_keys, "extract_requested_model"),
+        extract_actual_model=_opt_row_str(row, row_keys, "extract_actual_model"),
+        synth_requested_model=_opt_row_str(row, row_keys, "synth_requested_model"),
+        synth_actual_model=_opt_row_str(row, row_keys, "synth_actual_model"),
     )
 
 
@@ -424,17 +491,34 @@ class JobRepository:
                 )
             if "stage_updated_at" not in job_columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN stage_updated_at TEXT")
+            for llm_col in (
+                "llm_provider",
+                "extract_requested_model",
+                "extract_actual_model",
+                "synth_requested_model",
+                "synth_actual_model",
+            ):
+                if llm_col not in job_columns:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {llm_col} TEXT")
 
             conn.executescript(INDEXES_SCHEMA_SQL)
 
     def get_job(self, slug: str) -> JobRecord | None:
         """Busca uma vaga pelo `slug`, ou retorna `None` se inexistente."""
         with self.transaction() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE slug = ?", (slug,)).fetchone()
+            cols_sql = _jobs_select_sql(conn)
+            row = conn.execute(
+                f"SELECT {cols_sql} FROM jobs WHERE slug = ?",
+                (slug,),
+            ).fetchone()
         return _row_to_job_record(row) if row is not None else None
 
     def _require_job_in_tx(self, conn: sqlite3.Connection, slug: str) -> JobRecord:
-        row = conn.execute("SELECT * FROM jobs WHERE slug = ?", (slug,)).fetchone()
+        cols_sql = _jobs_select_sql(conn)
+        row = conn.execute(
+            f"SELECT {cols_sql} FROM jobs WHERE slug = ?",
+            (slug,),
+        ).fetchone()
         if row is None:
             raise JobNotFoundError(f"Vaga não encontrada no SQLite: {slug!r}")
         return _row_to_job_record(row)
@@ -568,9 +652,10 @@ class JobRepository:
             return []
 
         with self.transaction() as conn:
+            cols_sql = _jobs_select_sql(conn)
             rows = conn.execute(
-                """
-                SELECT *
+                f"""
+                SELECT {cols_sql}
                 FROM jobs
                 WHERE status = 'NEW'
                   AND dismissed = 0
@@ -589,6 +674,12 @@ class JobRepository:
         tex_path: str | Path,
         pdf_path: str | Path,
         sha256: str,
+        *,
+        llm_provider: str | None = None,
+        extract_requested_model: str | None = None,
+        extract_actual_model: str | None = None,
+        synth_requested_model: str | None = None,
+        synth_actual_model: str | None = None,
     ) -> JobRecord:
         """Transiciona `NEW` -> `READY_TO_APPLY`, grava artefatos e limpa `last_error`."""
         now = self._now_iso()
@@ -609,6 +700,11 @@ class JobRepository:
                     cv_sha256 = ?,
                     last_error = NULL,
                     cv_generated_at = ?,
+                    llm_provider = COALESCE(?, llm_provider),
+                    extract_requested_model = COALESCE(?, extract_requested_model),
+                    extract_actual_model = COALESCE(?, extract_actual_model),
+                    synth_requested_model = COALESCE(?, synth_requested_model),
+                    synth_actual_model = COALESCE(?, synth_actual_model),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
@@ -618,13 +714,28 @@ class JobRepository:
                     str(pdf_path),
                     sha256,
                     now,
+                    llm_provider,
+                    extract_requested_model,
+                    extract_actual_model,
+                    synth_requested_model,
+                    synth_actual_model,
                     now,
                     slug,
                 ),
             )
             return self._require_job_in_tx(conn, slug)
 
-    def record_build_failure(self, slug: str, error_msg: str) -> JobRecord:
+    def record_build_failure(
+        self,
+        slug: str,
+        error_msg: str,
+        *,
+        llm_provider: str | None = None,
+        extract_requested_model: str | None = None,
+        extract_actual_model: str | None = None,
+        synth_requested_model: str | None = None,
+        synth_actual_model: str | None = None,
+    ) -> JobRecord:
         """Incrementa `attempts`, registra `last_error` e mantém a vaga em `NEW`."""
         now = self._now_iso()
         with self.transaction() as conn:
@@ -640,10 +751,24 @@ class JobRepository:
                 SET attempts = attempts + 1,
                     last_error = ?,
                     status = 'NEW',
+                    llm_provider = COALESCE(?, llm_provider),
+                    extract_requested_model = COALESCE(?, extract_requested_model),
+                    extract_actual_model = COALESCE(?, extract_actual_model),
+                    synth_requested_model = COALESCE(?, synth_requested_model),
+                    synth_actual_model = COALESCE(?, synth_actual_model),
                     updated_at = ?
                 WHERE slug = ? AND status = 'NEW'
                 """,
-                (error_msg, now, slug),
+                (
+                    error_msg,
+                    llm_provider,
+                    extract_requested_model,
+                    extract_actual_model,
+                    synth_requested_model,
+                    synth_actual_model,
+                    now,
+                    slug,
+                ),
             )
             return self._require_job_in_tx(conn, slug)
 
@@ -653,6 +778,9 @@ class JobRepository:
         reason: str | None = None,
         *,
         match_score: float | None = None,
+        llm_provider: str | None = None,
+        extract_requested_model: str | None = None,
+        extract_actual_model: str | None = None,
     ) -> JobRecord:
         """Marca `dismissed = 1` preservando o `status` atual."""
         now = self._now_iso()
@@ -664,10 +792,21 @@ class JobRepository:
                 SET dismissed = 1,
                     match_score = COALESCE(?, match_score),
                     last_error = COALESCE(?, last_error),
+                    llm_provider = COALESCE(?, llm_provider),
+                    extract_requested_model = COALESCE(?, extract_requested_model),
+                    extract_actual_model = COALESCE(?, extract_actual_model),
                     updated_at = ?
                 WHERE slug = ?
                 """,
-                (match_score, reason, now, slug),
+                (
+                    match_score,
+                    reason,
+                    llm_provider,
+                    extract_requested_model,
+                    extract_actual_model,
+                    now,
+                    slug,
+                ),
             )
             return self._require_job_in_tx(conn, slug)
 
@@ -691,9 +830,10 @@ class JobRepository:
     def list_ready_queue(self) -> list[ReadyQueueItem]:
         """Lista vagas em `READY_TO_APPLY` não descartadas, sinalizando `apply_url` duplicada."""
         with self.transaction() as conn:
+            cols_sql = _jobs_select_sql(conn)
             rows = conn.execute(
-                """
-                SELECT *
+                f"""
+                SELECT {cols_sql}
                 FROM jobs
                 WHERE status = 'READY_TO_APPLY'
                   AND dismissed = 0
@@ -759,6 +899,11 @@ class JobRepository:
                     updated_at=rec.updated_at,
                     stage=rec.stage,
                     stage_updated_at=rec.stage_updated_at,
+                    llm_provider=rec.llm_provider,
+                    extract_requested_model=rec.extract_requested_model,
+                    extract_actual_model=rec.extract_actual_model,
+                    synth_requested_model=rec.synth_requested_model,
+                    synth_actual_model=rec.synth_actual_model,
                     duplicate_apply_url=bool(peers),
                     duplicate_slugs=peers,
                 )
@@ -793,7 +938,8 @@ class JobRepository:
     def list_jobs(self) -> list[JobRecord]:
         """Lista todas as vagas persistidas em ordem determinística por `slug`."""
         with self.transaction() as conn:
-            rows = conn.execute("SELECT * FROM jobs ORDER BY slug ASC").fetchall()
+            cols_sql = _jobs_select_sql(conn)
+            rows = conn.execute(f"SELECT {cols_sql} FROM jobs ORDER BY slug ASC").fetchall()
         return [_row_to_job_record(row) for row in rows]
 
     def update_job_stage(

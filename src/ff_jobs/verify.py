@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -211,9 +211,10 @@ class VerificationReport:
     total_gates: int
     sha256: dict[str, str | None]
     gates: tuple[GateResult, ...]
+    llm_usage: dict[str, Any] | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "passed": self.passed,
             "passed_gates": self.passed_gates,
             "total_gates": self.total_gates,
@@ -229,6 +230,41 @@ class VerificationReport:
                 for g in self.gates
             ],
         }
+        if self.llm_usage is not None:
+            payload["llm_usage"] = self.llm_usage
+        return payload
+
+    @classmethod
+    def from_json_dict(cls, data: Mapping[str, Any]) -> VerificationReport:
+        """Desserializa relatórios novos ou legados (sem `llm_usage`) de forma retrocompatível."""
+        raw_gates = data.get("gates", [])
+        gates = tuple(
+            GateResult(
+                gate=int(g["gate"]),
+                name=str(g["name"]),
+                passed=bool(g["passed"]),
+                errors=tuple(str(err) for err in g.get("errors", [])),
+                details=dict(g["details"]) if isinstance(g.get("details"), Mapping) else None,
+            )
+            for g in raw_gates
+            if isinstance(g, Mapping)
+        )
+        raw_sha = data.get("sha256", {})
+        sha_map: dict[str, str | None] = (
+            {str(k): (str(v) if v is not None else None) for k, v in raw_sha.items()}
+            if isinstance(raw_sha, Mapping)
+            else {}
+        )
+        raw_llm = data.get("llm_usage")
+        llm_usage = dict(raw_llm) if isinstance(raw_llm, Mapping) else None
+        return cls(
+            passed=bool(data["passed"]),
+            passed_gates=int(data["passed_gates"]),
+            total_gates=int(data["total_gates"]),
+            sha256=sha_map,
+            gates=gates,
+            llm_usage=llm_usage,
+        )
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -958,6 +994,7 @@ def verify_cv(
     output_pdf_path: Path | str | None = None,
     report_path: Path | str | None = None,
     required_skills: Sequence[str] = (),
+    llm_usage: Mapping[str, Any] | None = None,
 ) -> VerificationReport:
     """Executa os 5 gates fail-closed, grava `verification_report.json` e promove o PDF."""
     resolved_tex = Path(tex_path).expanduser()
@@ -1050,6 +1087,7 @@ def verify_cv(
         total_gates=5,
         sha256=sha_map,
         gates=gates,
+        llm_usage=dict(llm_usage) if llm_usage is not None else None,
     )
 
     if report_path is not None:
