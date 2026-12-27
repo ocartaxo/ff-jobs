@@ -257,6 +257,28 @@ def create_app(
                 help="Número máximo de páginas para coletar em GET /api/v1/agent/jobs.",
             ),
         ] = 1,
+        refresh: Annotated[
+            bool,
+            typer.Option(
+                "--refresh",
+                help=(
+                    "Re-sincroniza campos mutáveis de vagas existentes e detecta vagas "
+                    "NEW/READY_TO_APPLY encerradas ou ocultas remotamente."
+                ),
+            ),
+        ] = False,
+        refresh_max_pages: Annotated[
+            int | None,
+            typer.Option(
+                "--refresh-max-pages",
+                min=1,
+                max=50,
+                help=(
+                    "Número máximo de páginas em GET /api/v1/agent/jobs quando --refresh "
+                    "está ativo (padrão: --max-pages)."
+                ),
+            ),
+        ] = None,
         filters_config: Annotated[
             Path,
             typer.Option(
@@ -281,7 +303,14 @@ def create_app(
 
             synced_applied = 0
             inserted_new = 0
+            refreshed_existing = 0
+            remote_closed_count = 0
+            ready_changed_slugs: list[str] = []
             skipped_existing_or_hidden = 0
+
+            effective_pages = (
+                refresh_max_pages if refresh and refresh_max_pages is not None else max_pages
+            )
 
             with _managed_ctx(resolved_rebase_factory()) as rebase_client:
                 tracked_list: list[TrackedJob] = rebase_client.get_tracked_jobs()
@@ -306,9 +335,15 @@ def create_app(
                     elif tracked.etapa == "encerrada" or tracked.oculta:
                         skip_slugs.add(tracked.slug)
                         existing = repository.get_job(tracked.slug)
+                        eligible_statuses = (
+                            (JobStatus.NEW, JobStatus.READY_TO_APPLY)
+                            if refresh
+                            else (JobStatus.NEW,)
+                        )
                         if (
                             existing is not None
-                            and existing.status == JobStatus.NEW
+                            and existing.status in eligible_statuses
+                            and existing.dismiss_source != DismissSource.MANUAL.value
                             and not existing.dismissed
                         ):
                             repository.mark_dismissed(
@@ -317,16 +352,39 @@ def create_app(
                                 dismiss_source=DismissSource.REMOTE,
                                 dismiss_reason_code=DismissReasonCode.REMOTE_CLOSED,
                             )
+                            remote_closed_count += 1
 
                 filter_mapping = filters.model_dump()
-                for page_num in range(1, max_pages + 1):
+                for page_num in range(1, effective_pages + 1):
                     page_res = rebase_client.fetch_agent_jobs(filter_mapping, page=page_num)
                     for raw_job in page_res.jobs:
                         meta = _extract_job_metadata(raw_job)
                         slug = meta["slug"]
-                        if not slug or raw_job.get("oculta") is True or slug in skip_slugs:
+                        if not slug:
                             skipped_existing_or_hidden += 1
                             continue
+                        if raw_job.get("oculta") is True:
+                            if refresh:
+                                existing = repository.get_job(slug)
+                                if (
+                                    existing is not None
+                                    and existing.status in (JobStatus.NEW, JobStatus.READY_TO_APPLY)
+                                    and existing.dismiss_source != DismissSource.MANUAL.value
+                                    and not existing.dismissed
+                                ):
+                                    repository.mark_dismissed(
+                                        slug,
+                                        reason="Vaga oculta no catálogo Rebase",
+                                        dismiss_source=DismissSource.REMOTE,
+                                        dismiss_reason_code=DismissReasonCode.REMOTE_CLOSED,
+                                    )
+                                    remote_closed_count += 1
+                            skipped_existing_or_hidden += 1
+                            continue
+                        if slug in skip_slugs:
+                            skipped_existing_or_hidden += 1
+                            continue
+
                         was_inserted = repository.upsert_new_job(
                             slug=slug,
                             company=meta["company"],
@@ -340,6 +398,24 @@ def create_app(
                         )
                         if was_inserted:
                             inserted_new += 1
+                        elif refresh:
+                            refresh_res = repository.refresh_existing_job(
+                                slug=slug,
+                                company=meta["company"],
+                                title=meta["title"],
+                                apply_url=meta["apply_url"],
+                                rebase_url=meta["rebase_url"],
+                                salary=meta["salary"],
+                                hiring_models=meta["hiring_models"],
+                                published_at=meta["published_at"],
+                                raw_payload=raw_job,
+                            )
+                            if refresh_res.updated:
+                                refreshed_existing += 1
+                            else:
+                                skipped_existing_or_hidden += 1
+                            if refresh_res.ready_content_changed:
+                                ready_changed_slugs.append(slug)
                         else:
                             skipped_existing_or_hidden += 1
                     if not page_res.has_next:
@@ -348,12 +424,28 @@ def create_app(
             _print_error(err_console, "Erro no fetch", exc)
             raise typer.Exit(code=1) from exc
 
-        console.print(
-            f"[bold green]Coleta concluída:[/bold green] "
-            f"{inserted_new} novas (NEW), "
-            f"{synced_applied} sincronizadas como APPLIED, "
-            f"{skipped_existing_or_hidden} ignoradas/já existentes."
-        )
+        if refresh:
+            console.print(
+                f"[bold green]Coleta (--refresh) concluída:[/bold green] "
+                f"{inserted_new} novas (NEW), "
+                f"{refreshed_existing} atualizadas, "
+                f"{remote_closed_count} encerradas remotamente, "
+                f"{synced_applied} sincronizadas como APPLIED, "
+                f"{skipped_existing_or_hidden} ignoradas/sem alteração."
+            )
+            for changed_slug in ready_changed_slugs:
+                console.print(
+                    f"[yellow]Aviso (--refresh): conteúdo alterado em READY_TO_APPLY "
+                    f"({escape_markup(changed_slug)}) — cv_pdf_path e cv_sha256 preservados."
+                    f"[/yellow]"
+                )
+        else:
+            console.print(
+                f"[bold green]Coleta concluída:[/bold green] "
+                f"{inserted_new} novas (NEW), "
+                f"{synced_applied} sincronizadas como APPLIED, "
+                f"{skipped_existing_or_hidden} ignoradas/já existentes."
+            )
 
     @cli_app.command("build")
     def cmd_build(

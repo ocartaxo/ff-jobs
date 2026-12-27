@@ -131,6 +131,16 @@ class ReadyQueueItem(JobRecord):
 
 
 @dataclass(frozen=True, slots=True)
+class RefreshJobResult:
+    """Resultado da re-sincronização seletiva de campos mutáveis de uma vaga existente."""
+
+    slug: str
+    updated: bool
+    content_changed: bool
+    ready_content_changed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class EmailSyncStateRecord:
     """Cursor incremental IMAP por pasta (`email_sync_state`)."""
 
@@ -708,6 +718,108 @@ class JobRepository:
                 ),
             )
             return cursor.rowcount == 1
+
+    def refresh_existing_job(
+        self,
+        slug: str,
+        *,
+        company: str = "",
+        title: str = "",
+        apply_url: str = "",
+        rebase_url: str = "",
+        salary: str | None = None,
+        hiring_models: Sequence[str] | None = None,
+        published_at: str | None = None,
+        raw_payload: Mapping[str, Any] | None = None,
+    ) -> RefreshJobResult:
+        """Atualiza campos mutáveis de vaga existente sem regredir `APPLIED` ou `READY_TO_APPLY`.
+
+        Trava rigorosa de não-regressão (ADR-0002):
+        - Jamais rebaixa ou altera `APPLIED`.
+        - Jamais apaga `cv_tex_path`, `cv_pdf_path`, `cv_sha256` ou `dismiss_source='manual'`.
+        - Sinaliza `ready_content_changed=True` quando conteúdo mutável de `READY_TO_APPLY` muda.
+        """
+        clean_slug = slug.strip()
+        if not clean_slug:
+            raise ValueError("O campo 'slug' não pode ser vazio.")
+
+        now = self._now_iso()
+        with self.transaction() as conn:
+            current = self._require_job_in_tx(conn, clean_slug)
+            if current.status == JobStatus.APPLIED:
+                return RefreshJobResult(
+                    slug=clean_slug,
+                    updated=False,
+                    content_changed=False,
+                    ready_content_changed=False,
+                )
+
+            new_company = company if company else current.company
+            new_title = title if title else current.title
+            new_apply_url = apply_url if apply_url else current.apply_url
+            new_rebase_url = rebase_url if rebase_url else current.rebase_url
+            new_salary = salary if salary is not None else current.salary
+            new_models = (
+                tuple(str(m) for m in hiring_models)
+                if hiring_models is not None
+                else current.hiring_models
+            )
+            new_published_at = published_at if published_at is not None else current.published_at
+            new_payload = dict(raw_payload) if raw_payload is not None else current.raw_payload
+
+            changed = (
+                new_company != current.company
+                or new_title != current.title
+                or new_apply_url != current.apply_url
+                or new_rebase_url != current.rebase_url
+                or new_salary != current.salary
+                or new_models != current.hiring_models
+                or new_published_at != current.published_at
+                or new_payload != current.raw_payload
+            )
+            if not changed:
+                return RefreshJobResult(
+                    slug=clean_slug,
+                    updated=False,
+                    content_changed=False,
+                    ready_content_changed=False,
+                )
+
+            models_json = json.dumps(list(new_models), ensure_ascii=False)
+            payload_json = json.dumps(new_payload, ensure_ascii=False)
+            conn.execute(
+                """
+                UPDATE jobs
+                SET company = ?,
+                    title = ?,
+                    apply_url = ?,
+                    rebase_url = ?,
+                    salary = ?,
+                    hiring_models = ?,
+                    published_at = ?,
+                    raw_payload = ?,
+                    updated_at = ?
+                WHERE slug = ? AND status != 'APPLIED'
+                """,
+                (
+                    new_company,
+                    new_title,
+                    new_apply_url,
+                    new_rebase_url,
+                    new_salary,
+                    models_json,
+                    new_published_at,
+                    payload_json,
+                    now,
+                    clean_slug,
+                ),
+            )
+            return RefreshJobResult(
+                slug=clean_slug,
+                updated=True,
+                content_changed=True,
+                ready_content_changed=(current.status == JobStatus.READY_TO_APPLY),
+            )
 
     def sync_already_applied(
         self,
