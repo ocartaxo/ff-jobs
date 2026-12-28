@@ -17,6 +17,7 @@ from ff_jobs.schemas import (
     CutoffDetails,
     DismissSource,
     EvidenceGraph,
+    JobSource,
     NonBlankStr,
     StrictSchema,
     normalize_term,
@@ -91,6 +92,7 @@ class ReevaluationCandidate(StrictSchema):
     approved: StrictBool
     transition: Literal["REPROVADA -> APROVADA", "REPROVADA -> REPROVADA"]
     applied: StrictBool = False
+    job_source: JobSource = "catalog"
 
 
 class ReevaluationSkippedItem(StrictSchema):
@@ -276,6 +278,7 @@ def reevaluate_cutoff_jobs(
                 approved=decision.approved,
                 transition=transition,
                 applied=was_applied,
+                job_source="rebase_external" if job.source == "rebase_external" else "catalog",
             )
         )
 

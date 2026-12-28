@@ -901,6 +901,7 @@ class NearMissJob(StrictSchema):
     salary_display: str | None = None
     is_legacy: StrictBool = False
     updated_at: str = ""
+    job_source: JobSource = "catalog"
 
 
 class RejectedJobEntry(StrictSchema):
@@ -918,6 +919,7 @@ class RejectedJobEntry(StrictSchema):
     reason_summary: str = ""
     is_legacy: StrictBool = False
     updated_at: str = ""
+    job_source: JobSource = "catalog"
 
 
 class RejectedReport(StrictSchema):
@@ -1059,6 +1061,17 @@ def validate_uuid4(value: str) -> str:
 def external_slug_from_id(external_id: str) -> str:
     """Converte UUID v4 remoto no slug local canônico `'ext-<uuid-lowercase>'`."""
     return f"ext-{validate_uuid4(external_id)}"
+
+
+def canonical_external_application_key(raw_id: str) -> str:
+    """Unifica `<uuid>` e `ext-<uuid>` na mesma chave canônica `ext:<uuid>` (`RF-INT-006`)."""
+    cleaned = raw_id.strip()
+    candidate = cleaned[4:] if cleaned.lower().startswith("ext-") else cleaned
+    try:
+        return f"ext:{validate_uuid4(candidate)}"
+    except ValueError:
+        slug_tok = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")
+        return f"ext:{slug_tok or 'unknown'}"
 
 
 class ExternalContactInput(StrictSchema):

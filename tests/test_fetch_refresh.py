@@ -125,6 +125,9 @@ def test_fetch_refresh_selective_update_non_regression_and_rate_limit(tmp_path: 
                 },
             )
 
+        if request.url.path == "/api/v1/eu/externas":
+            return httpx.Response(200, headers={"X-RateLimit-Remaining": "50"}, json={"data": []})
+
         if request.url.path == "/api/v1/agent/jobs":
             pagina = int(request.url.params.get("pagina", "1"))
             agent_page_calls.append(pagina)

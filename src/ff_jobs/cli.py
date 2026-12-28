@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape as escape_markup
 from rich.table import Table
@@ -41,9 +46,24 @@ from ff_jobs.email_tracker import (
     inbox_replay,
     sync_inbox,
 )
+from ff_jobs.enrichment import (
+    EnrichmentQueue,
+    ExternalJobCollector,
+    SQLiteEnrichmentQueue,
+)
 from ff_jobs.evidence import (
     DEFAULT_EVIDENCE_GRAPH_PATH,
     build_evidence_graph_with_status,
+)
+from ff_jobs.external_collector import (
+    DEFAULT_ENRICH_TIMEOUT,
+    CollectorNeedsManualError,
+    CollectorTerminalError,
+    CollectorTransientError,
+    HTTPExternalJobCollector,
+    normalize_enriched_job,
+    parse_hiring_models_override,
+    resolve_enrich_timeout,
 )
 from ff_jobs.llm import (
     LLMClient,
@@ -61,7 +81,15 @@ from ff_jobs.metrics import (
     format_funnel_metrics_json,
 )
 from ff_jobs.pipeline import build_pending_jobs
-from ff_jobs.rebase import RebaseClient, RebaseError, TrackedJob
+from ff_jobs.rebase import (
+    DEFAULT_META_CACHE_PATH,
+    RebaseClient,
+    RebaseError,
+    RebaseInCatalogError,
+    RebaseInvalidParamsError,
+    TrackedJob,
+    load_or_refresh_meta_cache,
+)
 from ff_jobs.reevaluate import reevaluate_cutoff_jobs, retry_failed_builds
 from ff_jobs.rejected import (
     DEFAULT_NEAR_MISS_DELTA,
@@ -70,7 +98,21 @@ from ff_jobs.rejected import (
     export_rejected_report,
     format_rejected_report_json,
 )
-from ff_jobs.schemas import DismissReasonCode, DismissSource, EmailCategory, EvidenceGraph
+from ff_jobs.salary import format_salary_info
+from ff_jobs.schemas import (
+    EXTERNAL_CLEARABLE_FIELDS,
+    CollectedExternalJob,
+    DismissReasonCode,
+    DismissSource,
+    EmailCategory,
+    EnrichmentQueueItem,
+    EvidenceGraph,
+    ExternalJobRemote,
+    ExternalJobUpsertPayload,
+    external_slug_from_id,
+    strip_nul_bytes,
+    validate_uuid4,
+)
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
 
 
@@ -157,11 +199,370 @@ def _default_email_client_factory(email_config: EmailConfig) -> EmailProvider:
     )
 
 
+def _normalize_external_slug_arg(raw_slug: str) -> str:
+    cleaned = raw_slug.strip()
+    try:
+        return external_slug_from_id(validate_uuid4(cleaned))
+    except ValueError:
+        return cleaned
+
+
+def _load_contacts_json_arg(raw_value: str) -> list[dict[str, Any]]:
+    cleaned = raw_value.strip()
+    if cleaned.startswith("@"):
+        path_str = cleaned[1:].strip()
+        if not path_str:
+            raise ValueError("Caminho vazio após '@' em --contatos-json.")
+        file_path = Path(path_str).expanduser()
+        if not file_path.is_file():
+            raise ValueError(f"Arquivo de contatos não encontrado: {file_path}")
+        raw_text = file_path.read_text(encoding="utf-8")
+    else:
+        raw_text = cleaned
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, list):
+        raise ValueError("--contatos-json deve representar uma lista JSON de contatos.")
+    return parsed
+
+
+def _run_enrichment_batch(
+    *,
+    repository: JobRepository,
+    queue: EnrichmentQueue,
+    collector: ExternalJobCollector,
+    meta_cache_path: Path,
+    refresh_meta: bool,
+    limit: int,
+    slug: str | None,
+    retry_failed: bool,
+    re_enrich: bool,
+    all_done: bool,
+    jd_file: Path | None,
+    jd_stdin: bool,
+    local_override: str | None,
+    modelo_override: str | None,
+    salario_override: str | None,
+    seniority_override: str | None,
+    timeout: float | None,
+    dry_run: bool,
+    console: Console,
+    err_console: Console,
+    rebase_factory: Callable[[], Any],
+    clock: Callable[[], datetime],
+) -> None:
+    if modelo_override is not None:
+        parse_hiring_models_override(modelo_override)
+
+    meta, meta_warnings = load_or_refresh_meta_cache(
+        cache_path=meta_cache_path,
+        force_refresh=refresh_meta,
+        rebase_factory=rebase_factory,
+        clock=clock,
+    )
+    for warn in meta_warnings:
+        console.print(f"[yellow]Aviso:[/yellow] {escape_markup(warn)}")
+
+    normalized_slug = _normalize_external_slug_arg(slug) if slug is not None else None
+    effective_timeout = resolve_enrich_timeout(timeout)
+
+    # Modo manual: --jd-file ou --jd-stdin
+    if jd_file is not None or jd_stdin:
+        assert normalized_slug is not None
+        job = repository.get_job(normalized_slug)
+        if job is None:
+            raise ValueError(f"Slug {normalized_slug!r} não encontrado no banco SQLite.")
+        if job.source != "rebase_external" or not job.external_id:
+            raise ValueError(
+                f"A vaga {normalized_slug!r} possui source={job.source!r} "
+                "(esperado 'rebase_external')."
+            )
+
+        if jd_file is not None:
+            if not jd_file.is_file():
+                raise FileNotFoundError(f"Arquivo de descrição não encontrado: {jd_file}")
+            raw_jd = jd_file.read_text(encoding="utf-8")
+        else:
+            raw_jd = sys.stdin.read()
+
+        manual_text = strip_nul_bytes(raw_jd).strip()
+        if not manual_text:
+            raise ValueError("Descrição manual vazia após remoção de espaços.")
+        if len(manual_text) < 100:
+            console.print(
+                "[yellow]Aviso:[/yellow] Descrição manual possui menos de 100 caracteres; "
+                "aceita por ser entrada manual explícita."
+            )
+
+        collected_manual = CollectedExternalJob(
+            collection_method="manual",
+            title=job.title or None,
+            company_name=job.company or None,
+            apply_url=job.apply_url or None,
+            description_md=manual_text,
+        )
+        normalized = normalize_enriched_job(
+            job_slug=job.slug,
+            external_id=job.external_id,
+            remote_company=job.company,
+            remote_title=job.title,
+            remote_link=job.apply_url or None,
+            existing_raw_payload=job.raw_payload,
+            collected=collected_manual,
+            catalog_meta=meta,
+            local_override=local_override,
+            modelo_override=modelo_override,
+            salario_override=salario_override,
+            seniority_override=seniority_override,
+            collected_at=clock().astimezone(UTC).isoformat(),
+        )
+        if dry_run:
+            console.print(
+                f"[bold yellow]DRY-RUN[/bold yellow] ({escape_markup(job.slug)}): "
+                f"método={normalized.collection_method} | "
+                f"local={escape_markup(str(normalized.raw_payload.get('location') or '-'))} | "
+                f"modelos={escape_markup(','.join(normalized.hiring_models))} | "
+                f"salário={escape_markup(format_salary_info(normalized.salary_info))} | "
+                f"skills={len(normalized.raw_payload['skills'])} | "
+                f"desc_chars={len(manual_text)} | "
+                f"warnings={len(normalized.warnings)}"
+            )
+            return
+
+        queue.upsert_manual_done(
+            job.slug,
+            job.apply_url or None,
+            normalized.raw_payload,
+            salary_info=normalized.salary_info,
+            hiring_models=normalized.hiring_models,
+            apply_url=normalized.apply_url,
+            published_at=normalized.published_at,
+            salary_raw=normalized.salary_raw,
+            title=normalized.title,
+            company=normalized.company,
+        )
+        table = Table(title="Enriquecimento Manual (ff-jobs)")
+        table.add_column("Slug", style="cyan")
+        table.add_column("Método")
+        table.add_column("Status")
+        table.add_column("Skills", justify="right")
+        table.add_column("Salário", style="green")
+        table.add_column("Erro")
+        table.add_row(
+            escape_markup(job.slug),
+            "manual",
+            "[bold green]DONE[/bold green]",
+            str(len(normalized.raw_payload["skills"])),
+            escape_markup(format_salary_info(normalized.salary_info)),
+            "-",
+        )
+        console.print(table)
+        console.print("Resumo: 1 DONE, 0 PENDING/retry, 0 NEEDS_MANUAL, 0 FAILED.")
+        return
+
+    # Modo automático via fila
+    if re_enrich and not dry_run:
+        queue.reset_for_re_enrich(slug=normalized_slug, all_done=all_done)
+
+    lease_seconds = max(180, int(effective_timeout * 2))
+    if dry_run:
+        with repository.transaction() as conn:
+            where_clauses: list[str] = []
+            params: list[Any] = []
+            if re_enrich:
+                where_clauses.append("state = 'DONE' AND url IS NOT NULL")
+            elif retry_failed:
+                where_clauses.append(
+                    "(state = 'PENDING' OR (state = 'FAILED' AND url IS NOT NULL))"
+                )
+            else:
+                now_iso = clock().astimezone(UTC).isoformat()
+                where_clauses.append(
+                    "state = 'PENDING' AND (next_retry_at IS NULL OR next_retry_at <= ?)"
+                )
+                params.append(now_iso)
+            if normalized_slug is not None:
+                where_clauses.append("job_slug = ?")
+                params.append(normalized_slug)
+            params.append(limit)
+            raw_rows = conn.execute(
+                f"""
+                SELECT * FROM external_enrichment_queue
+                WHERE {' AND '.join(where_clauses)}
+                ORDER BY updated_at ASC, job_slug ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        claimed = [
+            EnrichmentQueueItem(
+                job_slug=str(r["job_slug"]),
+                url=str(r["url"]) if r["url"] is not None else None,
+                state=str(r["state"]),  # type: ignore[arg-type]
+                attempts=int(r["attempts"]),
+                next_retry_at=str(r["next_retry_at"]) if r["next_retry_at"] is not None else None,
+                collection_method=(
+                    str(r["collection_method"])  # type: ignore[arg-type]
+                    if r["collection_method"] is not None
+                    else None
+                ),
+                last_error=str(r["last_error"]) if r["last_error"] is not None else None,
+                updated_at=str(r["updated_at"]),
+                completed_at=str(r["completed_at"]) if r["completed_at"] is not None else None,
+            )
+            for r in raw_rows
+        ]
+    else:
+        claimed = queue.claim_pending(
+            limit,
+            slug=normalized_slug,
+            include_failed=retry_failed,
+            lease_seconds=lease_seconds,
+        )
+
+    if not claimed:
+        console.print("[dim]Nenhum item elegível na fila de enriquecimento.[/dim]")
+        return
+
+    rows_summary: list[tuple[str, str, str, str, str, str]] = []
+    counts = {"DONE": 0, "PENDING/retry": 0, "NEEDS_MANUAL": 0, "FAILED": 0}
+
+    for item in claimed:
+        job = repository.get_job(item.job_slug)
+        if job is None or not job.external_id:
+            if not dry_run:
+                queue.mark_failed(item.job_slug, "Registro de vaga externa ausente no SQLite.")
+            counts["FAILED"] += 1
+            rows_summary.append((item.job_slug, "-", "FAILED", "0", "-", "Vaga não encontrada"))
+            continue
+
+        if not item.url:
+            if not dry_run:
+                queue.mark_needs_manual(
+                    item.job_slug,
+                    "Vaga sem URL para coleta automática; use --jd-file/--jd-stdin.",
+                )
+            counts["NEEDS_MANUAL"] += 1
+            rows_summary.append(
+                (item.job_slug, "-", "NEEDS_MANUAL", "0", "-", "Sem URL; usar --jd-file")
+            )
+            continue
+
+        try:
+            collected = collector.collect(item.url, timeout=effective_timeout)
+            normalized = normalize_enriched_job(
+                job_slug=job.slug,
+                external_id=job.external_id,
+                remote_company=job.company,
+                remote_title=job.title,
+                remote_link=job.apply_url or item.url,
+                existing_raw_payload=job.raw_payload,
+                collected=collected,
+                catalog_meta=meta,
+                local_override=local_override,
+                modelo_override=modelo_override,
+                salario_override=salario_override,
+                seniority_override=seniority_override,
+                collected_at=clock().astimezone(UTC).isoformat(),
+            )
+            sal_disp = format_salary_info(normalized.salary_info)
+            skills_count = len(normalized.raw_payload["skills"])
+            if dry_run:
+                console.print(
+                    f"[bold yellow]DRY-RUN[/bold yellow] ({escape_markup(job.slug)}): "
+                    f"método={normalized.collection_method} | "
+                    f"local={escape_markup(str(normalized.raw_payload.get('location') or '-'))} | "
+                    f"modelos={escape_markup(','.join(normalized.hiring_models))} | "
+                    f"salário={escape_markup(sal_disp)} | "
+                    f"skills={skills_count} | "
+                    f"desc_chars={len(collected.description_md)} | "
+                    f"warnings={escape_markup(str(list(normalized.warnings)))}"
+                )
+            else:
+                queue.mark_done(
+                    job.slug,
+                    normalized.collection_method,
+                    normalized.raw_payload,
+                    salary_info=normalized.salary_info,
+                    hiring_models=normalized.hiring_models,
+                    apply_url=normalized.apply_url,
+                    published_at=normalized.published_at,
+                    salary_raw=normalized.salary_raw,
+                    title=normalized.title,
+                    company=normalized.company,
+                )
+            counts["DONE"] += 1
+            rows_summary.append(
+                (job.slug, normalized.collection_method, "DONE", str(skills_count), sal_disp, "-")
+            )
+        except CollectorTransientError as exc:
+            if dry_run:
+                status_lbl = "PENDING/retry"
+                counts["PENDING/retry"] += 1
+            else:
+                updated_item = queue.mark_retry(
+                    item.job_slug,
+                    str(exc),
+                    retry_after_seconds=exc.retry_after_seconds,
+                )
+                if updated_item.state == "FAILED":
+                    status_lbl = "FAILED"
+                    counts["FAILED"] += 1
+                else:
+                    status_lbl = "PENDING/retry"
+                    counts["PENDING/retry"] += 1
+            rows_summary.append((item.job_slug, "-", status_lbl, "0", "-", str(exc)[:70]))
+        except CollectorNeedsManualError as exc:
+            if not dry_run:
+                queue.mark_needs_manual(item.job_slug, str(exc))
+            counts["NEEDS_MANUAL"] += 1
+            rows_summary.append((item.job_slug, "-", "NEEDS_MANUAL", "0", "-", str(exc)[:70]))
+        except CollectorTerminalError as exc:
+            if not dry_run:
+                queue.mark_failed(item.job_slug, str(exc))
+            counts["FAILED"] += 1
+            rows_summary.append((item.job_slug, "-", "FAILED", "0", "-", str(exc)[:70]))
+        except Exception as exc:
+            _print_error(err_console, f"Falha inesperada ao enriquecer {item.job_slug}", exc)
+            if dry_run:
+                status_lbl = "PENDING/retry"
+                counts["PENDING/retry"] += 1
+            else:
+                updated_item = queue.mark_retry(item.job_slug, f"Erro inesperado: {exc}")
+                status_lbl = "FAILED" if updated_item.state == "FAILED" else "PENDING/retry"
+                counts[status_lbl] += 1
+            rows_summary.append((item.job_slug, "-", status_lbl, "0", "-", str(exc)[:70]))
+
+    table = Table(title=f"Enriquecimento de Vagas Externas ({len(rows_summary)})")
+    table.add_column("Slug", style="cyan")
+    table.add_column("Método")
+    table.add_column("Status")
+    table.add_column("Skills", justify="right")
+    table.add_column("Salário", style="green")
+    table.add_column("Erro")
+    for s_slug, s_method, s_status, s_skills, s_sal, s_err in rows_summary:
+        table.add_row(
+            escape_markup(s_slug),
+            escape_markup(s_method),
+            escape_markup(s_status),
+            escape_markup(s_skills),
+            escape_markup(s_sal),
+            escape_markup(s_err),
+        )
+    console.print(table)
+    console.print(
+        f"Resumo: {counts['DONE']} DONE, {counts['PENDING/retry']} PENDING/retry, "
+        f"{counts['NEEDS_MANUAL']} NEEDS_MANUAL, {counts['FAILED']} FAILED."
+    )
+
+
 def create_app(
     *,
     rebase_factory: Callable[[], Any] | None = None,
     llm_factory: Callable[[], LLMClient] | None = None,
     email_client_factory: Callable[[EmailConfig], EmailProvider] | None = None,
+    enrichment_queue_factory: Callable[[JobRepository], EnrichmentQueue] | None = None,
+    external_collector_factory: Callable[[], ExternalJobCollector] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> typer.Typer:
     """Cria a aplicação Typer com injeção explícita de dependências (sem estado global)."""
     cli_app = typer.Typer(
@@ -176,9 +577,16 @@ def create_app(
     console = Console()
     err_console = Console(stderr=True)
 
+    resolved_clock = clock or (lambda: datetime.now(UTC))
     resolved_rebase_factory = rebase_factory or (lambda: RebaseClient())
     resolved_llm_factory = llm_factory or (lambda: create_llm_client_from_env())
     resolved_email_factory = email_client_factory or _default_email_client_factory
+    resolved_queue_factory = enrichment_queue_factory or (
+        lambda repo: SQLiteEnrichmentQueue(repo, clock=resolved_clock)
+    )
+    resolved_collector_factory = external_collector_factory or (
+        lambda: HTTPExternalJobCollector(clock=resolved_clock)
+    )
 
     @cli_app.callback()
     def main(
@@ -246,6 +654,424 @@ def create_app(
             f"{metric_count} métricas declaradas) -> {result.output_path}"
         )
 
+    @cli_app.command("add-external")
+    def cmd_add_external(
+        url: Annotated[
+            str | None,
+            typer.Argument(
+                help="URL da vaga externa (opcional com --id ou --allow-no-link)."
+            ),
+        ] = None,
+        external_id: Annotated[
+            str | None,
+            typer.Option("--id", help="UUID v4 de vaga externa existente (edição)."),
+        ] = None,
+        clear_link: Annotated[
+            bool,
+            typer.Option("--clear-link", help="Remove o link remoto (envia link: null)."),
+        ] = False,
+        empresa: Annotated[str | None, typer.Option("--empresa", help="Nome da empresa.")] = None,
+        cargo: Annotated[str | None, typer.Option("--cargo", help="Título/cargo da vaga.")] = None,
+        etapa: Annotated[
+            str | None,
+            typer.Option(
+                "--etapa",
+                help="Etapa (guardada, aplicada, processo, oferta, encerrada).",
+            ),
+        ] = None,
+        nota: Annotated[
+            str | None,
+            typer.Option("--nota", help="Nota registrada em nota_no_historico."),
+        ] = None,
+        data_do_evento: Annotated[
+            str | None,
+            typer.Option("--data-do-evento", help="Data/timestamp ISO-8601 do evento."),
+        ] = None,
+        tipo: Annotated[str | None, typer.Option("--tipo", help="Tipo do evento.")] = None,
+        desfecho: Annotated[
+            str | None,
+            typer.Option("--desfecho", help="Desfecho (permitido apenas com --etapa encerrada)."),
+        ] = None,
+        proximo_passo: Annotated[
+            str | None,
+            typer.Option("--proximo-passo", help="Próximo passo (<= 200 chars)."),
+        ] = None,
+        prazo: Annotated[
+            str | None,
+            typer.Option("--prazo", help="Prazo no formato YYYY-MM-DD."),
+        ] = None,
+        vez: Annotated[
+            str | None,
+            typer.Option("--vez", help="De quem é a vez ('minha' ou 'empresa')."),
+        ] = None,
+        salario_do_processo: Annotated[
+            str | None,
+            typer.Option("--salario-do-processo", help="Salário do processo (<= 120 chars)."),
+        ] = None,
+        titulo_do_processo: Annotated[
+            str | None,
+            typer.Option("--titulo-do-processo", help="Título real do processo."),
+        ] = None,
+        contatos_json: Annotated[
+            str | None,
+            typer.Option(
+                "--contatos-json",
+                help="Lista JSON inline ou @arquivo.json de contatos (<= 10 itens).",
+            ),
+        ] = None,
+        fixada: Annotated[
+            bool | None,
+            typer.Option("--fixada/--no-fixada", help="Fixa ou desafixa no topo da etapa."),
+        ] = None,
+        clear_fields: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--clear",
+                help=(
+                    "Limpa campo anulável (prazo, vez, salario_do_processo, "
+                    "titulo_do_processo, proximo_passo)."
+                ),
+            ),
+        ] = None,
+        allow_no_link: Annotated[
+            bool,
+            typer.Option(
+                "--allow-no-link",
+                help="Permite criar vaga sem URL (exige --empresa e --cargo).",
+            ),
+        ] = False,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run",
+                help="Valida e imprime UUID e payload JSON sem HTTP nem escrita no SQLite.",
+            ),
+        ] = False,
+    ) -> None:
+        """Cadastra ou edita uma vaga externa no Rebase Jobs e enfileira enriquecimento."""
+        is_creation = external_id is None
+        try:
+            target_id = validate_uuid4(external_id) if external_id is not None else str(uuid4())
+        except ValueError as exc:
+            _print_error(err_console, "Validação pré-voo (--id)", exc)
+            raise typer.Exit(code=2) from exc
+
+        if url is not None and clear_link:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "Não combine URL posicional com --clear-link.",
+            )
+            raise typer.Exit(code=2)
+
+        if is_creation and url is None and not clear_link:
+            if (
+                not allow_no_link
+                or not (empresa and empresa.strip())
+                or not (cargo and cargo.strip())
+            ):
+                _print_error(
+                    err_console,
+                    "Validação pré-voo",
+                    "Criação sem URL exige --allow-no-link, --empresa e --cargo.",
+                )
+                raise typer.Exit(code=2)
+
+        if is_creation and fixada is not None and etapa is None:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "--fixada/--no-fixada na criação exige --etapa explícita.",
+            )
+            raise typer.Exit(code=2)
+
+        body_dict: dict[str, Any] = {}
+        if url is not None:
+            body_dict["link"] = url
+        elif clear_link:
+            body_dict["link"] = None
+
+        field_pairs = (
+            ("empresa", empresa),
+            ("cargo", cargo),
+            ("etapa", etapa.strip().lower() if etapa is not None else None),
+            ("nota_no_historico", nota),
+            ("data_do_evento", data_do_evento),
+            ("tipo", tipo),
+            ("desfecho", desfecho),
+            ("proximo_passo", proximo_passo),
+            ("prazo", prazo),
+            ("vez", vez.strip().lower() if vez is not None else None),
+            ("salario_do_processo", salario_do_processo),
+            ("titulo_do_processo", titulo_do_processo),
+            ("fixada", fixada),
+        )
+        for key, val in field_pairs:
+            if val is not None:
+                body_dict[key] = val
+
+        if contatos_json is not None:
+            try:
+                body_dict["contatos"] = _load_contacts_json_arg(contatos_json)
+            except (ValueError, json.JSONDecodeError, OSError) as exc:
+                _print_error(err_console, "Validação pré-voo (--contatos-json)", exc)
+                raise typer.Exit(code=2) from exc
+
+        if clear_fields:
+            for field_name in clear_fields:
+                norm_field = field_name.strip().lower()
+                if norm_field not in EXTERNAL_CLEARABLE_FIELDS:
+                    _print_error(
+                        err_console,
+                        "Validação pré-voo (--clear)",
+                        f"Campo não anulável via --clear: {field_name!r} "
+                        f"(permitidos: {sorted(EXTERNAL_CLEARABLE_FIELDS)!r}).",
+                    )
+                    raise typer.Exit(code=2)
+                if norm_field in body_dict:
+                    _print_error(
+                        err_console,
+                        "Validação pré-voo (--clear)",
+                        f"Conflito: '--clear {norm_field}' combinado com valor explícito.",
+                    )
+                    raise typer.Exit(code=2)
+                body_dict[norm_field] = None
+
+        if not body_dict:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "Nenhum campo ou URL informado para enviar ao Rebase.",
+            )
+            raise typer.Exit(code=2)
+
+        try:
+            payload_obj = ExternalJobUpsertPayload.model_validate(body_dict)
+        except ValidationError as exc:
+            _print_error(err_console, "Validação pré-voo", exc)
+            raise typer.Exit(code=2) from exc
+
+        if dry_run:
+            serialized = json.dumps(
+                payload_obj.model_dump(exclude_unset=True),
+                ensure_ascii=False,
+                indent=2,
+            )
+            console.print(
+                f"[bold yellow]DRY-RUN[/bold yellow] UUID={escape_markup(target_id)} "
+                f"slug={escape_markup(external_slug_from_id(target_id))}"
+            )
+            typer.echo(serialized)
+            return
+
+        try:
+            repository = JobRepository(db_path, clock=resolved_clock)
+        except (FFJobsDBError, OSError, ValueError) as exc:
+            _print_error(err_console, "Erro ao abrir SQLite", exc)
+            raise typer.Exit(code=1) from exc
+
+        try:
+            with _managed_ctx(resolved_rebase_factory()) as rebase_client:
+                remote_job: ExternalJobRemote = rebase_client.upsert_external_job(
+                    target_id, payload_obj
+                )
+                ignored = getattr(rebase_client, "last_ignored_params", ())
+                if ignored:
+                    console.print(
+                        "[yellow]Aviso:[/yellow] Parâmetros ignorados pelo Rebase: "
+                        f"{escape_markup(repr(list(ignored)))}"
+                    )
+        except RebaseInCatalogError as exc:
+            _print_error(err_console, "Vaga já presente no catálogo (409 in_catalog)", exc)
+            raise typer.Exit(code=1) from exc
+        except RebaseInvalidParamsError as exc:
+            hint = ""
+            if "empresa" not in body_dict or "cargo" not in body_dict:
+                hint = " Informe --empresa e --cargo explicitamente."
+            _print_error(err_console, "Parâmetros rejeitados pelo Rebase (422)", f"{exc}{hint}")
+            raise typer.Exit(code=1) from exc
+        except (RebaseError, ValueError) as exc:
+            _print_error(err_console, "Erro em add-external", exc)
+            raise typer.Exit(code=1) from exc
+
+        try:
+            sync_res = repository.upsert_external_skeleton(remote_job)
+        except Exception as exc:
+            expected_slug = external_slug_from_id(target_id)
+            _print_error(
+                err_console,
+                "PUT remoto concluído, mas falhou persistência SQLite local",
+                f"{exc} | external_id={target_id} | slug={expected_slug}. "
+                f"Reconcilie executando 'ff-jobs fetch --include-externals' ou "
+                f"'ff-jobs add-external --id {target_id}'.",
+            )
+            raise typer.Exit(code=1) from exc
+
+        action_lbl = "criada" if sync_res.created else "atualizada"
+        queue_lbl = sync_res.queue_state or "sem fila (sem link)"
+        console.print(
+            f"[bold green]Vaga externa {action_lbl}:[/bold green] "
+            f"slug={escape_markup(sync_res.slug)} | "
+            f"empresa={escape_markup(remote_job.empresa)} | "
+            f"cargo={escape_markup(remote_job.cargo)} | "
+            f"fila={escape_markup(queue_lbl)}"
+        )
+
+    @cli_app.command("enrich-externals")
+    def cmd_enrich_externals(
+        limit: Annotated[
+            int,
+            typer.Option("--limit", min=1, help="Máximo de itens processados por execução."),
+        ] = 10,
+        slug: Annotated[
+            str | None,
+            typer.Option("--slug", help="Processa apenas uma vaga (ext-<uuid> ou <uuid>)."),
+        ] = None,
+        retry_failed: Annotated[
+            bool,
+            typer.Option(
+                "--retry-failed",
+                help="Reseta itens FAILED elegíveis antes da coleta.",
+            ),
+        ] = False,
+        re_enrich: Annotated[
+            bool,
+            typer.Option(
+                "--re-enrich",
+                help="Reexecuta coleta sobre itens DONE (exige --slug ou --all).",
+            ),
+        ] = False,
+        all_items: Annotated[
+            bool,
+            typer.Option("--all", help="Confirmação explícita para --re-enrich sem --slug."),
+        ] = False,
+        jd_file: Annotated[
+            Path | None,
+            typer.Option("--jd-file", help="Descrição manual UTF-8 em arquivo (exige --slug)."),
+        ] = None,
+        jd_stdin: Annotated[
+            bool,
+            typer.Option("--jd-stdin", help="Descrição manual via stdin (exige --slug)."),
+        ] = False,
+        local: Annotated[
+            str | None,
+            typer.Option("--local", help="Override manual para location."),
+        ] = None,
+        modelo: Annotated[
+            str | None,
+            typer.Option(
+                "--modelo",
+                help="Override manual para hiring_models (CSV: clt,pj,eor,nao-informado).",
+            ),
+        ] = None,
+        salario: Annotated[
+            str | None,
+            typer.Option("--salario", help="Override textual de salário anunciado."),
+        ] = None,
+        seniority: Annotated[
+            str | None,
+            typer.Option("--seniority", help="Override manual para seniority."),
+        ] = None,
+        timeout: Annotated[
+            float | None,
+            typer.Option(
+                "--timeout",
+                min=1.0,
+                envvar="FF_JOBS_ENRICH_TIMEOUT",
+                help="Timeout de leitura HTTP em segundos.",
+            ),
+        ] = None,
+        meta_cache_path: Annotated[
+            Path,
+            typer.Option(
+                "--meta-cache-path",
+                envvar="FF_JOBS_META_CACHE_PATH",
+                help="Caminho do cache TTL de GET /api/v1/meta.",
+            ),
+        ] = DEFAULT_META_CACHE_PATH,
+        refresh_meta: Annotated[
+            bool,
+            typer.Option("--refresh-meta", help="Ignora TTL e força nova leitura de /meta."),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", help="Exibe dados extraídos sem gravar no banco."),
+        ] = False,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Consome `external_enrichment_queue` e normaliza vagas externas em `jobs.db`."""
+        if jd_file is not None and jd_stdin:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "Não combine --jd-file com --jd-stdin.",
+            )
+            raise typer.Exit(code=2)
+        if (jd_file is not None or jd_stdin) and slug is None:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "--jd-file e --jd-stdin exigem --slug.",
+            )
+            raise typer.Exit(code=2)
+        if re_enrich and slug is None and not all_items:
+            _print_error(
+                err_console,
+                "Validação pré-voo",
+                "--re-enrich exige --slug ou --all.",
+            )
+            raise typer.Exit(code=2)
+        if modelo is not None:
+            try:
+                parse_hiring_models_override(modelo)
+            except ValueError as exc:
+                _print_error(err_console, "Validação pré-voo (--modelo)", exc)
+                raise typer.Exit(code=2) from exc
+
+        try:
+            repository = JobRepository(db_path, clock=resolved_clock)
+            queue = resolved_queue_factory(repository)
+            meta_rebase_factory = (
+                rebase_factory
+                if rebase_factory is not None
+                else (lambda: RebaseClient(require_token=False))
+            )
+            with _managed_ctx(resolved_collector_factory()) as collector:
+                _run_enrichment_batch(
+                    repository=repository,
+                    queue=queue,
+                    collector=collector,
+                    meta_cache_path=meta_cache_path,
+                    refresh_meta=refresh_meta,
+                    limit=limit,
+                    slug=slug,
+                    retry_failed=retry_failed,
+                    re_enrich=re_enrich,
+                    all_done=all_items,
+                    jd_file=jd_file,
+                    jd_stdin=jd_stdin,
+                    local_override=local,
+                    modelo_override=modelo,
+                    salario_override=salario,
+                    seniority_override=seniority,
+                    timeout=timeout if timeout is not None else DEFAULT_ENRICH_TIMEOUT,
+                    dry_run=dry_run,
+                    console=console,
+                    err_console=err_console,
+                    rebase_factory=meta_rebase_factory,
+                    clock=resolved_clock,
+                )
+        except (FileNotFoundError, ValueError, RebaseError, FFJobsDBError, OSError) as exc:
+            _print_error(err_console, "Erro em enrich-externals", exc)
+            raise typer.Exit(code=1) from exc
+
     @cli_app.command("fetch")
     def cmd_fetch(
         max_pages: Annotated[
@@ -279,6 +1105,29 @@ def create_app(
                 ),
             ),
         ] = None,
+        include_externals: Annotated[
+            bool,
+            typer.Option(
+                "--include-externals/--no-externals",
+                envvar="FF_JOBS_FETCH_INCLUDE_EXTERNALS",
+                help="Sincroniza vagas externas via GET /api/v1/eu/externas.",
+            ),
+        ] = True,
+        enrich_externals: Annotated[
+            bool,
+            typer.Option(
+                "--enrich-externals",
+                help="Executa enrich-externals automaticamente sobre itens PENDING após o fetch.",
+            ),
+        ] = False,
+        enrich_limit: Annotated[
+            int,
+            typer.Option(
+                "--enrich-limit",
+                min=1,
+                help="Limite de itens processados quando --enrich-externals está ativo.",
+            ),
+        ] = 10,
         filters_config: Annotated[
             Path,
             typer.Option(
@@ -296,10 +1145,10 @@ def create_app(
             ),
         ] = DEFAULT_DB_PATH,
     ) -> None:
-        """Coleta vagas no Rebase Jobs deduplicando com `eu/vagas` (`NEW` / `APPLIED`)."""
+        """Coleta vagas no Rebase Jobs deduplicando com `eu/vagas` e `eu/externas`."""
         try:
             filters = load_filters_config(filters_config)
-            repository = JobRepository(db_path)
+            repository = JobRepository(db_path, clock=resolved_clock)
 
             synced_applied = 0
             inserted_new = 0
@@ -308,11 +1157,37 @@ def create_app(
             ready_changed_slugs: list[str] = []
             skipped_existing_or_hidden = 0
 
+            ext_created = 0
+            ext_updated = 0
+            ext_applied = 0
+            ext_closed = 0
+
             effective_pages = (
                 refresh_max_pages if refresh and refresh_max_pages is not None else max_pages
             )
 
             with _managed_ctx(resolved_rebase_factory()) as rebase_client:
+                if include_externals:
+                    for raw_ext in rebase_client.get_external_jobs():
+                        try:
+                            remote_ext = ExternalJobRemote.from_api_dict(raw_ext)
+                        except (ValidationError, ValueError):
+                            continue
+                        ext_res = repository.upsert_external_skeleton(
+                            remote_ext,
+                            allow_refresh_ready_closed=refresh,
+                            enqueue=True,
+                            enqueue_http_only=True,
+                        )
+                        if ext_res.created:
+                            ext_created += 1
+                        elif ext_res.updated_remote:
+                            ext_updated += 1
+                        if ext_res.synced_applied:
+                            ext_applied += 1
+                        if ext_res.remote_closed:
+                            ext_closed += 1
+
                 tracked_list: list[TrackedJob] = rebase_client.get_tracked_jobs()
                 skip_slugs: set[str] = set()
 
@@ -447,6 +1322,50 @@ def create_app(
                 f"{skipped_existing_or_hidden} ignoradas/já existentes."
             )
 
+        if include_externals:
+            queue = resolved_queue_factory(repository)
+            q_counts = queue.count_by_state()
+            console.print(
+                f"[cyan]Externas:[/cyan] {ext_created} novas, "
+                f"{ext_updated} atualizadas, "
+                f"{ext_applied} sincronizadas como APPLIED, "
+                f"{ext_closed} encerradas remotamente | "
+                f"Fila de enriquecimento: {q_counts['PENDING']} PENDING, "
+                f"{q_counts['NEEDS_MANUAL']} NEEDS_MANUAL."
+            )
+
+        if enrich_externals:
+            try:
+                queue = resolved_queue_factory(repository)
+                with _managed_ctx(resolved_collector_factory()) as collector:
+                    _run_enrichment_batch(
+                        repository=repository,
+                        queue=queue,
+                        collector=collector,
+                        meta_cache_path=DEFAULT_META_CACHE_PATH,
+                        refresh_meta=False,
+                        limit=enrich_limit,
+                        slug=None,
+                        retry_failed=False,
+                        re_enrich=False,
+                        all_done=False,
+                        jd_file=None,
+                        jd_stdin=False,
+                        local_override=None,
+                        modelo_override=None,
+                        salario_override=None,
+                        seniority_override=None,
+                        timeout=None,
+                        dry_run=False,
+                        console=console,
+                        err_console=err_console,
+                        rebase_factory=resolved_rebase_factory,
+                        clock=resolved_clock,
+                    )
+            except (FileNotFoundError, ValueError, RebaseError, FFJobsDBError, OSError) as exc:
+                _print_error(err_console, "Erro ao enriquecer externas no fetch", exc)
+                raise typer.Exit(code=1) from exc
+
     @cli_app.command("build")
     def cmd_build(
         limit: Annotated[
@@ -549,6 +1468,11 @@ def create_app(
                 if job.status != JobStatus.NEW:
                     raise ValueError(
                         f"Vaga {slug!r} está em estado {job.status.value} (esperado NEW)."
+                    )
+                if job.source == "rebase_external" and not job.enriched_at:
+                    raise ValueError(
+                        f"Vaga externa {slug!r} ainda não foi enriquecida. "
+                        f"Execute 'ff-jobs enrich-externals --slug {slug}' antes do build."
                     )
                 target_jobs = [job]
             else:
@@ -678,6 +1602,7 @@ def create_app(
 
         table = Table(title=f"Fila Pronta para Aplicação ({len(items)})")
         table.add_column("Slug", style="cyan")
+        table.add_column("Origem", no_wrap=True)
         table.add_column("Empresa")
         table.add_column("Cargo")
         table.add_column("Score", justify="right", no_wrap=True)
@@ -688,6 +1613,7 @@ def create_app(
         for item in items:
             score_str = f"{item.match_score:.2f}" if item.match_score is not None else "-"
             sal_str = item.format_monthly_salary()
+            origem_str = "external" if item.source == "rebase_external" else "catalog"
             url_display = (
                 f"{item.apply_url} [bold yellow](DUPLICADA: "
                 f"{', '.join(item.duplicate_slugs)})[/bold yellow]"
@@ -696,6 +1622,7 @@ def create_app(
             )
             table.add_row(
                 item.slug,
+                origem_str,
                 item.company,
                 item.title,
                 score_str,
@@ -754,11 +1681,20 @@ def create_app(
                 sha_str = updated.cv_sha256 or "n/a"
                 nota = f"Aplicada via ff-jobs | score={score_str} | cv_sha256={sha_str}"
                 with _managed_ctx(resolved_rebase_factory()) as rebase_client:
-                    rebase_client.mark_job_applied(
-                        slug=updated.slug,
-                        nota=nota,
-                        proximo_passo="Aguardar retorno da empresa",
-                    )
+                    if updated.source == "rebase_external" and updated.external_id:
+                        ext_payload = ExternalJobUpsertPayload(
+                            etapa="aplicada",
+                            vez="empresa",
+                            nota_no_historico=nota,
+                            proximo_passo="Aguardar retorno da empresa",
+                        )
+                        rebase_client.upsert_external_job(updated.external_id, ext_payload)
+                    else:
+                        rebase_client.mark_job_applied(
+                            slug=updated.slug,
+                            nota=nota,
+                            proximo_passo="Aguardar retorno da empresa",
+                        )
         except (FFJobsDBError, RebaseError, ValueError) as exc:
             _print_error(err_console, "Erro em mark-applied", exc)
             raise typer.Exit(code=1) from exc
@@ -794,6 +1730,17 @@ def create_app(
         """Marca `dismissed = 1` preservando `status` e opcionalmente oculta no Rebase Jobs."""
         repository = JobRepository(db_path)
         try:
+            existing_job = repository.get_job(slug)
+            if (
+                hide_remote
+                and existing_job is not None
+                and existing_job.source == "rebase_external"
+            ):
+                raise ValueError(
+                    f"A vaga {slug!r} é externa (source='rebase_external'): "
+                    "PUT /api/v1/eu/ocultas/{slug} é exclusivo de vagas do catálogo; "
+                    "execute 'dismiss' sem --hide-remote."
+                )
             repository.mark_dismissed(
                 slug,
                 reason=reason,
@@ -948,6 +1895,7 @@ def create_app(
         if report.candidates:
             table = Table(title="Diff da Reavaliação Local (cutoff)")
             table.add_column("Slug", style="cyan")
+            table.add_column("Origem", no_wrap=True)
             table.add_column("Empresa")
             table.add_column("Transição", no_wrap=True)
             table.add_column("Cobertura", justify="right", no_wrap=True)
@@ -956,6 +1904,7 @@ def create_app(
             for cand in report.candidates:
                 old_cov = f"{cand.old_coverage:.2f}" if cand.old_coverage is not None else "n/a"
                 cov_diff = f"{old_cov} -> {cand.new_coverage:.2f}"
+                origem_str = "external" if cand.job_source == "rebase_external" else "catalog"
                 trans_label = (
                     f"[bold green]{cand.transition}[/bold green]"
                     if cand.approved
@@ -963,6 +1912,7 @@ def create_app(
                 )
                 table.add_row(
                     escape_markup(cand.slug),
+                    origem_str,
                     escape_markup(cand.company),
                     trans_label,
                     cov_diff,
@@ -1639,6 +2589,7 @@ def create_app(
         if report.items:
             items_table = Table(title=f"Vagas Ignoradas ({len(report.items)})")
             items_table.add_column("Slug", style="cyan")
+            items_table.add_column("Fonte", no_wrap=True)
             items_table.add_column("Origem", no_wrap=True)
             items_table.add_column("Motivo", no_wrap=True)
             items_table.add_column("Cobertura", justify="right", no_wrap=True)
@@ -1651,8 +2602,10 @@ def create_app(
                     if item.must_have_coverage is not None
                     else "-"
                 )
+                src_label = "external" if item.job_source == "rebase_external" else "catalog"
                 items_table.add_row(
                     escape_markup(item.slug),
+                    src_label,
                     escape_markup(item.dismiss_source),
                     escape_markup(item.dismiss_reason_code),
                     cov_str,

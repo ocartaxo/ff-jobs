@@ -389,6 +389,8 @@ template_path: "{TEMPLATE_PATH.as_posix()}"
                     },
                 },
             )
+        if request.url.path == "/api/v1/eu/externas":
+            return httpx.Response(200, json={"data": []})
         if request.url.path == "/api/v1/agent/jobs":
             return httpx.Response(
                 200,
@@ -427,6 +429,8 @@ template_path: "{TEMPLATE_PATH.as_posix()}"
                     "meta": {"total": 3, "pagina": 1, "paginas": 1, "por_pagina": 20},
                 },
             )
+        if request.url.path == "/api/v1/eu/externas" and request.method == "GET":
+            return httpx.Response(200, json={"data": []})
         if request.method == "PUT":
             body = json.loads(request.content.decode("utf-8")) if request.content else None
             put_requests.append((request.url.path, body))
@@ -670,6 +674,8 @@ def test_cli_fetch_marks_remote_closed_without_touching_manual_or_applied(
                     ]
                 },
             )
+        if request.url.path == "/api/v1/eu/externas":
+            return httpx.Response(200, json={"data": []})
         if request.url.path == "/api/v1/agent/jobs":
             return httpx.Response(
                 200,

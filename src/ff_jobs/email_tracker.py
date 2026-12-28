@@ -23,10 +23,14 @@ from ff_jobs.email_client import (
 )
 from ff_jobs.rebase import CATEGORY_TO_REBASE_STAGE, RebaseClient
 from ff_jobs.schemas import (
+    MAX_PROXIMO_PASSO_CHARS,
     ApplicationStage,
     EmailCategory,
     EmailClassification,
+    ExternalJobUpsertPayload,
     RawEmailEnvelope,
+    canonical_external_application_key,
+    validate_uuid4,
 )
 
 DETERMINISTIC_CLASSIFIER_VERSION: Final[str] = "det-v1"
@@ -747,6 +751,22 @@ def _corporate_domains_from_envelope(
     return domains
 
 
+def _canonical_app_key_for_slug(
+    slug: str,
+    jobs_by_slug: Mapping[str, JobRecord] | None = None,
+) -> str:
+    job = jobs_by_slug.get(slug) if jobs_by_slug is not None else None
+    if job is not None and (job.source == "rebase_external" or job.external_id):
+        return canonical_external_application_key(job.external_id or job.slug)
+    if slug.lower().startswith("ext-"):
+        try:
+            validate_uuid4(slug[4:])
+            return canonical_external_application_key(slug)
+        except ValueError:
+            pass
+    return f"job:{slug}"
+
+
 def resolve_application(
     envelope: RawEmailEnvelope,
     classification: EmailClassification | EmailClassificationRecord,
@@ -763,16 +783,25 @@ def resolve_application(
         return ApplicationResolution(None, None, "not_recruitment")
 
     effective_config = config or EmailConfig()
+    jobs_by_slug = {job.slug: job for job in jobs}
 
     # 1. Herança direta da thread (`thread_root_id`)
     if thread_resolved_slugs and envelope.thread_root_id in thread_resolved_slugs:
         slug = thread_resolved_slugs[envelope.thread_root_id]
-        return ApplicationResolution(f"job:{slug}", slug, "thread_inherited")
+        return ApplicationResolution(
+            _canonical_app_key_for_slug(slug, jobs_by_slug),
+            slug,
+            "thread_inherited",
+        )
 
     if repo is not None:
         persisted_slug = repo.find_job_slug_for_thread(envelope.thread_root_id)
         if persisted_slug is not None:
-            return ApplicationResolution(f"job:{persisted_slug}", persisted_slug, "thread_db")
+            return ApplicationResolution(
+                _canonical_app_key_for_slug(persisted_slug, jobs_by_slug),
+                persisted_slug,
+                "thread_db",
+            )
 
     # 2. Cruzamento com vagas em `jobs.db` (domínio de `apply_url` + empresa + título)
     corp_domains = _corporate_domains_from_envelope(envelope, effective_config)
@@ -832,16 +861,21 @@ def resolve_application(
             best_score = rank_tuple
 
     if best_job is not None:
-        return ApplicationResolution(f"job:{best_job.slug}", best_job.slug, "jobs_db")
+        return ApplicationResolution(
+            _canonical_app_key_for_slug(best_job.slug, jobs_by_slug),
+            best_job.slug,
+            "jobs_db",
+        )
 
     # 3. Cruzamento com vagas externas (`GET /api/v1/eu/externas`)
     best_ext_key: str | None = None
+    best_ext_slug: str | None = None
     best_ext_score: tuple[int, float, str] = (0, 0.0, "")
 
     for idx, ext in enumerate(external_jobs):
         ext_company = str(ext.get("empresa") or ext.get("company") or "")
         ext_title = str(ext.get("titulo") or ext.get("title") or ext.get("cargo") or "")
-        ext_url = str(ext.get("url") or ext.get("apply_url") or "")
+        ext_url = str(ext.get("link") or ext.get("url") or ext.get("apply_url") or "")
         ext_id = str(ext.get("id") or ext.get("slug") or f"idx-{idx}")
 
         url_host, board_slug = _extract_url_host_and_board(ext_url)
@@ -862,16 +896,22 @@ def resolve_application(
             continue
 
         title_score = _token_overlap_score(role_hint, ext_title)
-        cand_key = f"ext:{_normalize_slug_token(ext_id) or idx}"
+        cand_key = canonical_external_application_key(ext_id)
+        cand_slug: str | None = None
+        if cand_key.startswith("ext:"):
+            candidate_local_slug = f"ext-{cand_key[4:]}"
+            if candidate_local_slug in jobs_by_slug:
+                cand_slug = candidate_local_slug
         cand_score = (match_tier, title_score, cand_key)
         if best_ext_key is None or cand_score[:2] > best_ext_score[:2] or (
             cand_score[:2] == best_ext_score[:2] and cand_key < best_ext_key
         ):
             best_ext_key = cand_key
+            best_ext_slug = cand_slug
             best_ext_score = cand_score
 
     if best_ext_key is not None:
-        return ApplicationResolution(best_ext_key, None, "external_jobs")
+        return ApplicationResolution(best_ext_key, best_ext_slug, "external_jobs")
 
     # 4. Herança de `application_key` da thread ou chave determinística fallback
     if thread_resolved_keys and envelope.thread_root_id in thread_resolved_keys:
@@ -977,6 +1017,7 @@ def replay_projections(
     """
     effective_config = config or EmailConfig()
     jobs = repo.list_jobs()
+    jobs_by_slug = {job.slug: job for job in jobs}
     messages = repo.list_email_messages()
     envelopes_by_mid = {m.message_id: m.parse_envelope() for m in messages}
     latest_cls = repo.list_email_classifications(latest_only=True)
@@ -1037,7 +1078,7 @@ def replay_projections(
             for s in candidates_slug:
                 slug_counts[s] = slug_counts.get(s, 0) + 1
             thread_slug = min(slug_counts, key=lambda s: (-slug_counts[s], s))
-            thread_key = f"job:{thread_slug}"
+            thread_key = _canonical_app_key_for_slug(thread_slug, jobs_by_slug)
         elif candidates_key:
             candidates_key.sort(key=lambda pair: (pair[0], pair[1]))
             thread_key = candidates_key[0][1]
@@ -1047,7 +1088,10 @@ def replay_projections(
             if cls.category == EmailCategory.NOT_RECRUITMENT:
                 target_key, target_slug = None, None
             elif thread_slug is not None:
-                target_key, target_slug = f"job:{thread_slug}", thread_slug
+                target_key, target_slug = (
+                    _canonical_app_key_for_slug(thread_slug, jobs_by_slug),
+                    thread_slug,
+                )
             elif thread_key is not None:
                 target_key, target_slug = thread_key, None
             else:
@@ -1158,13 +1202,33 @@ def sync_events_to_rebase(
         nota = f"[ff-jobs email] {winning.category.value}: {winning.evidence_quote[:180]}".strip()
 
         if not dry_run:
-            rebase_client.update_job_stage(
-                slug=slug,
-                etapa=remote_etapa,
-                nota=nota,
-                proximo_passo=winning.next_step,
-                prazo=winning.event_date[:10] if winning.event_date else None,
-            )
+            job_rec = repo.get_job(slug)
+            if job_rec is not None and job_rec.source == "rebase_external" and job_rec.external_id:
+                raw_prazo = winning.event_date[:10] if winning.event_date else None
+                valid_prazo = (
+                    raw_prazo
+                    if raw_prazo and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_prazo)
+                    else None
+                )
+                ext_payload = ExternalJobUpsertPayload(
+                    etapa=remote_etapa,  # type: ignore[arg-type]
+                    nota_no_historico=nota,
+                    proximo_passo=(
+                        winning.next_step[:MAX_PROXIMO_PASSO_CHARS]
+                        if winning.next_step and winning.next_step.strip()
+                        else None
+                    ),
+                    prazo=valid_prazo,
+                )
+                rebase_client.upsert_external_job(job_rec.external_id, ext_payload)
+            else:
+                rebase_client.update_job_stage(
+                    slug=slug,
+                    etapa=remote_etapa,
+                    nota=nota,
+                    proximo_passo=winning.next_step,
+                    prazo=winning.event_date[:10] if winning.event_date else None,
+                )
             for rec in records:
                 repo.mark_classification_synced_remote(rec.id)
                 synced_classifications += 1

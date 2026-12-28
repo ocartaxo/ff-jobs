@@ -536,6 +536,7 @@ def compute_rejected_report(
                 reason_summary=reason_summary,
                 is_legacy=resolved.is_legacy,
                 updated_at=job.updated_at,
+                job_source="rebase_external" if job.source == "rebase_external" else "catalog",
             )
         )
 

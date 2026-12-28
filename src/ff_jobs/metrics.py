@@ -9,12 +9,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ff_jobs.db import JobRepository, JobStatus
+from ff_jobs.db import JobRecord, JobRepository, JobStatus
 from ff_jobs.schemas import (
     ApplicationStage,
     CompanyFunnelMetrics,
     EmailCategory,
     FunnelMetrics,
+    canonical_external_application_key,
+    validate_uuid4,
 )
 
 DEFAULT_GHOSTED_DAYS = 30
@@ -88,6 +90,27 @@ class _ApplicationAccumulator:
             self.first_rejection_ts = dt
 
 
+def _is_ext_uuid_slug(slug: str) -> bool:
+    if not slug.lower().startswith("ext-"):
+        return False
+    try:
+        validate_uuid4(slug[4:])
+        return True
+    except ValueError:
+        return False
+
+
+def _canonical_app_key_for_slug(
+    slug: str,
+    job: JobRecord | None = None,
+) -> str:
+    if job is not None and (job.source == "rebase_external" or job.external_id):
+        return canonical_external_application_key(job.external_id or job.slug)
+    if _is_ext_uuid_slug(slug):
+        return canonical_external_application_key(slug)
+    return f"job:{slug}"
+
+
 def compute_funnel_metrics(
     repo: JobRepository,
     *,
@@ -124,7 +147,7 @@ def compute_funnel_metrics(
     for job in jobs_by_slug.values():
         if job.status != JobStatus.APPLIED:
             continue
-        acc = _get_acc(f"job:{job.slug}")
+        acc = _get_acc(_canonical_app_key_for_slug(job.slug, job))
         if job.company.strip():
             acc.company = job.company.strip()
         applied_dt = _parse_iso_dt(job.applied_at) or _parse_iso_dt(job.created_at)
@@ -161,7 +184,7 @@ def compute_funnel_metrics(
         if cls.application_key:
             app_key = cls.application_key
         elif cls.job_slug:
-            app_key = f"job:{cls.job_slug}"
+            app_key = _canonical_app_key_for_slug(cls.job_slug, jobs_by_slug.get(cls.job_slug))
         elif msg is not None:
             app_key = f"thread:{msg.thread_root_id}"
         else:
