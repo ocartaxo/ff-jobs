@@ -4,7 +4,7 @@
 - **Data**: 2026-12-26
 
 ## Contexto
-Com a cadeia automática de *fallback* entre modelos de um mesmo provedor ([ADR-0007](0007-sintese-estruturada-multi-provedor-llm-fallback-de-cota-e-suporte-a-ollama.md)), uma execução de `ff-jobs build` pode requisitar `gemini-4-neon` e concluir `extract_job_spec` em `gemini-4-carbon` e `synthesize_cv` em `gemini-4-hydrogen` após respostas `HTTP 429`, `404` ou *timeout*. Antes desta evolução, o pipeline não registrava qual modelo efetivamente respondeu `200` em cada etapa: nem na saída Rich da CLI, nem em `verification_report.json`, nem em `data/jobs.db`.
+Com a cadeia automática de *fallback* entre modelos de um mesmo provedor ([ADR-0007](0007-sintese-estruturada-multi-provedor-llm-fallback-de-cota-e-suporte-a-ollama.md), revisada em [ADR-0016](0016-cadeia-de-modelos-llm-enxuta-para-geracao-de-cv.md)), uma execução de `ff-jobs build` pode requisitar `gemini-helium` e concluir `extract_job_spec` em `gemini-4-hydrogen` e `synthesize_cv` em `gemini-3.8-flash` após respostas `HTTP 429`, `404` ou *timeout*. Antes desta evolução, o pipeline não registrava qual modelo efetivamente respondeu `200` em cada etapa: nem na saída Rich da CLI, nem em `verification_report.json`, nem em `data/jobs.db`.
 
 Essa lacuna dificultava auditoria de custo/qualidade dos currículos gerados, diagnóstico de *degradação silenciosa* durante picos de cota e correlação entre falhas de *gates* e o modelo real utilizado. Além disso, a evolução precisava preservar compatibilidade total com bancos `jobs.db` legados, relatórios `verification_report.json` anteriores e rollback cirúrgico sem quebrar `SELECT`s ou o `CHECK` estrito de `jobs.status`.
 

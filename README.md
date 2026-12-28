@@ -16,7 +16,7 @@
 
 O **FF-Jobs** (`ff-jobs`) é um serviço CLI local escrito em **Python 3.12+** que automatiza a descoberta, deduplicação e triagem técnica de vagas via API REST v1 do **Rebase Jobs** e gera currículos de página única em **LaTeX/PDF** sobre um template imutável (`templates/ats_optmized.tex`). O projeto elimina dois problemas recorrentes em automações de carreira: a fragilidade de *scrapers*/automação de navegador e a alucinação de competências técnicas por LLMs, combinando **Typer + Rich**, **Pydantic v2** estrito, **httpx**, **Jinja2**, **SQLite em modo WAL**, **LuaLaTeX (TeX Live)** e inspeção binária de PDF via **PyMuPDF + Poppler**.
 
-De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evidence_graph.json`) comprovando autoria real de código (`git log --author` $\cap$ manifestos de pacotes $\cap$ imports efetivos via AST/parsers), coleta vagas respeitando a cota de `60 req/min` com *throttling* proativo, aplica um **Hard-Blocker Gate** aritmético antes de gastar *tokens* de geração e sintetiza dados estruturados (`CVData`) usando **Google Gemini** (com cadeia de *fallback* automático), **Anthropic Claude** (Opus/Sonnet/Haiku), **Ollama** (local ou *cloud* particular) ou provedores compatíveis com **OpenAI**. Cada documento passa por um verificador externo *fail-closed* de **5 gates** (com até `3` ciclos de autocorreção guiada por diagnóstico) e só então ingressa na fila `READY_TO_APPLY` com checklist Markdown e sincronização bidirecional de candidatura — **sem utilizar Playwright ou Selenium**.
+De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evidence_graph.json`) comprovando autoria real de código (`git log --author` $\cap$ manifestos de pacotes $\cap$ imports efetivos via AST/parsers), coleta vagas respeitando a cota de `60 req/min` com *throttling* proativo, aplica um **Hard-Blocker Gate** aritmético antes de gastar *tokens* de geração e sintetiza dados estruturados (`CVData`) usando **Google Gemini** (Helium / Hydrogen / 3.8 Flash com cadeia de *fallback* automático), **Anthropic Claude** (Sonnet 5.6 / Haiku 5.5), **Ollama** (local ou *cloud* particular) ou provedores compatíveis com **OpenAI** (série GPT-6: `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`). Cada documento passa por um verificador externo *fail-closed* de **5 gates** (com até `3` ciclos de autocorreção guiada por diagnóstico) e só então ingressa na fila `READY_TO_APPLY` com checklist Markdown e sincronização bidirecional de candidatura — **sem utilizar Playwright ou Selenium**.
 
 ---
 
@@ -41,7 +41,7 @@ De ponta a ponta, o pipeline constrói um grafo local de evidências (`data/evid
 * **Imutabilidade Criptográfica do Template (`template_spec.py`, `render.py`)**: `templates/ats_optmized.tex` é tratado como ativo estritamente somente-leitura (`write_cv_tex` e `verify_cv` abortam com `ValueError` qualquer tentativa de escrita em `templates/`). O preâmbulo é particionado byte a byte antes de `\begin{document}` preservando o invariante `preamble + body == tex_source`, enquanto o corpo é renderizado via **Jinja2** com delimitadores LaTeX-safe (`\VAR{...}`, `\BLOCK{...}`, `\#{...}`), escape formal em passagem única dos 10 caracteres especiais do TeX (`\`, `&`, `%`, `$`, `#`, `_`, `{`, `}`, `~`, `^`) e sanitização estrutural de URLs (`http`, `https`, `mailto`). Para contornar o conflito `\portuguesedate` do pacote `babel` no TeX Live 2023 sem tocar um único byte do template, `verify.py` injeta um *hook* em tempo de compilação via `latexmk -usepretex -pretex=...`.
 * **Grafo de Evidências com Prova Cruzada de Autoria (`evidence.py`)**: uma tecnologia só ingressa como `source_type="code_authored"` (`verified_import=True`) quando satisfaz simultaneamente três provas: (1) arquivo tocado pelo candidato com linhas adicionadas (`added > 0`) em `git log --fixed-strings --author=... --numstat --no-merges` (decompondo `Nome <email>` e variantes ASCII sem acento via normalização Unicode `NFKD`, ignorando prosa `.md`/`.rst`/`.adoc`), (2) dependência declarada em manifesto estruturado (`pyproject.toml`, `requirements*.txt`, `package.json`, `go.mod`, `Cargo.toml`, `pom.xml`, `build.gradle*`, `CMakeLists.txt`) ou infraestrutura autoral (`Dockerfile`, `*.tf`), e (3) importação real com linha rastreável via `ast.parse` (Python) ou extratores dedicados (JS/TS, Go, JVM, Rust e `#include` C/C++). O cache `data/evidence_graph.json` é invalidado automaticamente pela tripla `(repos_head_sha, metrics_sha256, git_author)`.
 * **Hard-Blocker Gate Aritmético Pré-Síntese (`schemas.py`, `pipeline.py`)**: após extrair `JobSpec`, `evaluate_cutoff` executa em complexidade $O((M + K) \cdot N)$ (para $M$ `must_haves`, $K$ `nice_to_haves` e $N$ itens no `EvidenceGraph`), verificando `hard_blockers`, varredura textual de `hard_exclusions` e cobertura mínima `must_have_coverage >= min_must_have_score` (padrão `0.60`), além de calcular o `weighted_match_score` (peso `2` para `must_haves` e `1` para `nice_to_haves`). Vagas reprovadas são marcadas com `dismissed = 1` em `0` ciclos de build, economizando *tokens* de síntese e compilações LaTeX.
-* **Síntese Multi-Provedor via HTTP Puro sem Manipulação de `.tex` (`llm.py`)**: o LLM jamais emite comandos LaTeX; `StructuredHTTPLLMClient` opera diretamente sobre `httpx.Client` (`temperature = 0.0`, sem SDKs proprietários) compilando schemas Pydantic v2 (`extra="forbid"`, `frozen=True`) para *Structured Outputs* da OpenAI (`to_strict_json_schema`) ou JSON Schema com `$defs` resolvidos *inline* para Gemini e Ollama (`to_gemini_json_schema`). Inclui compactação de contexto (`_compact_job_payload`, `_compact_evidence_items`), filtragem de blocos de raciocínio (`"thought": true` no Gemini e `<think>...</think>` no Ollama), normalização de `0.0.0.0` $\to$ `127.0.0.1` para `OLLAMA_HOST` e cadeia automática de *fallback* no Gemini (`gemini-4-neon` $\to$ `gemini-4-carbon` $\to$ `gemini-4-hydrogen` $\to$ `gemini-3.8-flash` $\to$ `gemini-3.5-flash-lite` $\to$ `gemma-4-31b-it` $\to$ `gemma-4-26b-a4b-it`) com detecção imediata de cota zero (`limit: 0`, `PerDay`).
+* **Síntese Multi-Provedor via HTTP Puro sem Manipulação de `.tex` (`llm.py`)**: o LLM jamais emite comandos LaTeX; `StructuredHTTPLLMClient` opera diretamente sobre `httpx.Client` (`temperature = 0.0`, sem SDKs proprietários) compilando schemas Pydantic v2 (`extra="forbid"`, `frozen=True`) para *Structured Outputs* da OpenAI (`to_strict_json_schema`) ou JSON Schema com `$defs` resolvidos *inline* para Gemini e Ollama (`to_gemini_json_schema`). Inclui compactação de contexto (`_compact_job_payload`, `_compact_evidence_items`), filtragem de blocos de raciocínio (`"thought": true` no Gemini e `<think>...</think>` no Ollama), normalização de `0.0.0.0` $\to$ `127.0.0.1` para `OLLAMA_HOST` e cadeias automáticas de *fallback* enxutas no Gemini (`gemini-helium` $\to$ `gemini-4-hydrogen` $\to$ `gemini-3.8-flash` $\to$ `gemini-3.5-flash-lite` $\to$ `gemma-4-31b-it` $\to$ `gemma-4-26b-a4b-it`), Claude (`claude-sonnet-5-6` $\to$ `claude-haiku-5-5`) e OpenAI (`gpt-6.2-sol` $\to$ `gpt-6.1-terra` $\to$ `gpt-6-luna`) com detecção imediata de cota zero (`limit: 0`, `PerDay`).
 * **Verificador Único Fail-Closed de 5 Gates e Promoção Atômica (`verify.py`)**: valida aterramento factual (resolução de 100% dos `evidence_ref` + varredura de `68` padrões canônicos em `_SCAN_TECH_PATTERNS` sobre `.tex` e PDF + `len(project.summary) <= 150`), determinismo byte-exato, compilação LuaLaTeX isolada em `tempfile.TemporaryDirectory` (`1` página exata e `0` `Overfull \[hv]box`), geometria física (margens dentro da tolerância de `4.5pt` do `data/baseline.json`, colisão de *bounding boxes* de palavras em $O(W^2)$ e integridade de anotações de hyperlink) e compatibilidade ATS (`pdffonts` `Noto Sans` + leitura monotônica em `pdftotext -raw` e `-layout`). O PDF só é promovido para `output/<slug>/cv_<slug>.pdf` quando atinge **5/5 PASS**.
 * **Rastreamento de Modelo LLM Efetivo em Fallback (`llm.py`, `pipeline.py`, `verify.py`, `db.py`)**: preserva `requested_model` imutável e registra `LLMCallMetadata` por etapa (`extract_job_spec` e `synthesize_cv`) indicando qual modelo respondeu `200` após *fallbacks* `429`/`404`/timeout. Persiste `llm_usage` em `verification_report.json` (com `from_json_dict` retrocompatível) e colunas ortogonais `llm_provider` e `*_requested_model`/`*_actual_model` em `jobs.db`, exibindo `<req>-><act>` na tabela e telemetria Rich de `ff-jobs build`.
 * **Normalização e Estimativa Salarial Mensal com Airgap do CV (`salary.py`, `schemas.py`, `db.py`)**: normaliza faixas anunciadas (anual, mensal, horária, diária) em moeda nativa ISO-4217 com filtro anti-benefício e, apenas na ausência de salário anunciado, estima faixa calibrada por país, senioridade, contrato (PJ vs. CLT) e especialidade. Mantém *airgap* estrito fora de `CVData`, prompts de `synthesize_cv`, `.tex` e PDF; persiste apenas em `job_spec.json` e colunas `salary_*` do SQLite e exibe em `build`, `queue` e `output/fila.md`.
@@ -196,7 +196,7 @@ stateDiagram-v2
 | `ff-jobs dismiss` | `<slug>`, `--hide-remote`, `--reason`, `--db-path` | Marca `dismissed = 1` com `dismiss_source='manual'`/`dismiss_reason_code='manual'` preservando `status` no SQLite; com `--hide-remote`, oculta a vaga na conta Rebase (`PUT /api/v1/eu/ocultas/{slug}`). | ✅ Completo |
 | `ff-jobs rejected` | `--source`, `--reason`, `--since-days`, `--near-miss-delta` (`0.15`), `--limit` (`20`), `--export <arquivo.md\|.json>`, `--json`, `--evidence-path`, `--sources-config`, `--db-path` | Relatório determinístico (0 HTTP/LLM) separando `cutoff`, `build_exhausted`, `manual`, `remote` e legados; lista *near-misses* com faixa salarial e ranking de `must_haves` ausentes com sinalização anti-alucinação (*indexação/sinônimo* vs. *portfólio*). | ✅ Completo |
 | `ff-jobs reevaluate` | `--dry-run` (padrão), `--apply`, `--retry-failed`, `--since-days`, `--slug`, `--filters-config`, `--evidence-path`, `--db-path` | Reavalia localmente em memória (0 HTTP/LLM) vagas `dismiss_source='cutoff'` contra `EvidenceGraph` e `filters.yaml` atuais; nunca reativa `manual`, `remote`, `READY_TO_APPLY` ou `APPLIED`. `--retry-failed` reseta apenas `build_exhausted`. | ✅ Completo |
-| `ff-jobs models` | `--provider`, `--llm-base-url` | Lista modelos suportados (**Gemini**, **Claude** Opus/Sonnet e **OpenAI** GPT-6/5/4.1) ou consulta `GET /api/tags` no **Ollama** (`--provider ollama`). | ✅ Completo |
+| `ff-jobs models` | `--provider`, `--llm-base-url` | Lista modelos suportados (**Gemini** Helium/Hydrogen/3.8 Flash/Gemma 4, **Claude** Sonnet 5.6/Haiku 5.5 e **OpenAI** série GPT-6) ou consulta `GET /api/tags` no **Ollama** (`--provider ollama`). | ✅ Completo |
 | `ff-jobs inbox-sync` | `--since-days`, `--limit`, `--dry-run`, `--sync-rebase`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Lê e-mails via IMAP estritamente *read-only* (`EXAMINE` + `BODY.PEEK[]`), sanitiza PII, classifica (Tier 1 determinístico + Tier 2 LLM *grounded*), reconcilia por thread, projeta `jobs.stage` e sincroniza etapas no Rebase somente com `--sync-rebase`. | ✅ Completo |
 | `ff-jobs inbox-replay` | `--reclassify`, `--version-suffix`, `--provider`, `--model`, `--llm-base-url`, `--email-config`, `--db-path` | Recalcula deterministicamente reconciliações por thread e projeções `jobs.stage` a partir do Event Store local (`email_messages` + `email_classifications`), emitindo `state_sha256`. | ✅ Completo |
 | `ff-jobs stats` | `--export <arquivo.md\|.json>`, `--json`, `--ghosted-days`, `--db-path` | Exibe métricas do funil deduplicadas por `application_key` distinto com destaque para o **Contador de Rejeições**, taxas, *ghosting* (`> 30d`), medianas e quebra por empresa. | ✅ Completo |
@@ -213,10 +213,10 @@ stateDiagram-v2
 | **Rebase Jobs** | `GET /api/v1/agent/jobs` | Coleta anúncios completos (`esconder_ocultas=true`, teto de `10` *skills*, omissão de parâmetros vazios e *throttling* em `X-RateLimit-Remaining <= 2`). | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/vagas/{slug}` | Registra candidatura externa (`etapa="aplicada"`, `vez="empresa"`) com filtro em nível de transporte que bloqueia a chave proibida `versao_do_cv`. | ✅ Completo |
 | **Rebase Jobs** | `PUT /api/v1/eu/ocultas/{slug}` | Oculta vaga descartada no catálogo remoto quando acionado `ff-jobs dismiss <slug> --hide-remote`. | ✅ Completo |
-| **Google Gemini** | `POST /models/{model}:generateContent` | Síntese estruturada via `responseJsonSchema` (`$defs` *inline*), descarte de partes `thought` e *fallback* automático entre `7` modelos Gemini/Gemma. | ✅ Completo |
-| **Anthropic Claude** | `POST /v1/messages` | Síntese estruturada via `output_config.format` (`json_schema`), suporte a **Opus** (`claude-opus-5-6`/`5-5`), **Sonnet** (`claude-sonnet-5-6`/`5-5`) e **Haiku**, filtro de blocos `thinking` e *fallback* em `404`/`429`/`529`/timeout. | ✅ Completo |
+| **Google Gemini** | `POST /models/{model}:generateContent` | Síntese estruturada via `responseJsonSchema` (`$defs` *inline*), descarte de partes `thought` e *fallback* automático entre `6` modelos Gemini/Gemma iniciando em `gemini-helium`. | ✅ Completo |
+| **Anthropic Claude** | `POST /v1/messages` | Síntese estruturada via `output_config.format` (`json_schema`), suporte a **Sonnet 5.6** (`claude-sonnet-5-6`) e **Haiku 5.5** (`claude-haiku-5-5`), filtro de blocos `thinking` e *fallback* em `404`/`429`/`529`/timeout. | ✅ Completo |
 | **Ollama** | `POST /api/chat` e `GET /api/tags` | Inferência soberana local ou *cloud* privada (`stream: false`, schema em `format`, limpeza de `<think>...</think>`, `Bearer` opcional e *timeout* `180s`). | ✅ Completo |
-| **OpenAI-Compat** | `POST /chat/completions` | Síntese estruturada com `response_format.json_schema` (`strict: true`), catálogo **GPT-6** (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`), **GPT-5** (`gpt-5.4`, `gpt-5`), **GPT-4.1** e `gpt-4o-mini` com *fallback* automático. | ✅ Completo |
+| **OpenAI-Compat** | `POST /chat/completions` | Síntese estruturada com `response_format.json_schema` (`strict: true`), catálogo **GPT-6** (`gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`) com *fallback* automático. | ✅ Completo |
 
 ### Matriz dos 5 Gates Fail-Closed (`src/ff_jobs/verify.py`)
 
@@ -237,7 +237,7 @@ ff-jobs/
 ├── .agents/                 # Exemplo de configuração MCP para assistentes locais
 ├── config/                  # Templates YAML rastreados (*.example.yaml) e configs locais ignoradas
 ├── data/                    # Estado local em runtime: jobs.db, evidence_graph.json e baseline.json
-├── docs/adr/                # 14 Architecture Decision Records (ADR-0001 a ADR-0014)
+├── docs/adr/                # 16 Architecture Decision Records (ADR-0001 a ADR-0016)
 ├── output/                  # Artefatos auditáveis gerados por vaga aprovada e fila exportada
 ├── src/ff_jobs/             # Código-fonte principal do pacote Python 3.12+ (18 módulos)
 ├── templates/               # Template LuaLaTeX imutável e somente-leitura (ats_optmized.tex)
@@ -275,7 +275,9 @@ ff-jobs/
 │       ├── 0011-destaque-tipografico-ancorado-de-keywords-e-metricas-com-orcamento-bold.md
 │       ├── 0012-auditoria-estruturada-de-descartes-e-diagnostico-do-cutoff-em-sqlite.md
 │       ├── 0013-relatorio-analitico-de-vagas-ignoradas-near-misses-e-politica-anti-alucinacao.md
-│       └── 0014-reavaliacao-local-deterministica-do-cutoff-e-protecao-de-decisao-humana.md
+│       ├── 0014-reavaliacao-local-deterministica-do-cutoff-e-protecao-de-decisao-humana.md
+│       ├── 0015-gestao-e-enriquecimento-de-vagas-externas.md
+│       └── 0016-cadeia-de-modelos-llm-enxuta-para-geracao-de-cv.md
 ├── src/
 │   └── ff_jobs/
 │       ├── __init__.py                                            # Versão canônica do pacote (__version__ = "0.1.0")
@@ -419,11 +421,11 @@ O `ff-jobs` resolve parâmetros seguindo três regras determinísticas de preced
 | :--- | :--- | :--- | :--- |
 | `REBASE_API_TOKEN` | — | *(obrigatória)* | Token Bearer pessoal (`rbj_...`) gerado em `https://rebasedev.com.br/jobs/perfil/agentes`. |
 | `FF_JOBS_LLM_PROVIDER` | `--provider` (`build`, `models`) | Auto-detectado | Provedor de síntese estruturada: `"gemini"`, `"claude"` (alias `"anthropic"`), `"openai"` ou `"ollama"`. |
-| `FF_JOBS_LLM_MODEL` | `--model` (`build`) | `gemini-4-neon` / `claude-opus-5-6` / `gpt-6.3-astra` | Nome do modelo ou apelido (`neon`, `carbon`, `hydrogen`, `opus`, `sonnet`, `haiku`, `astra`, `sol`, `terra`, `luna`). Obrigatório no Ollama. |
+| `FF_JOBS_LLM_MODEL` | `--model` (`build`) | `gemini-helium` / `claude-sonnet-5-6` / `gpt-6.2-sol` | Nome do modelo ou apelido (`helium`, `hydrogen`, `3.8-flash`, `sonnet`, `haiku`, `sol`, `terra`, `luna`). Obrigatório no Ollama. |
 | `FF_JOBS_LLM_BASE_URL` | `--llm-base-url` (`build`, `models`) | URL oficial do provedor | Sobrepõe o endpoint HTTP base (`https://api.openai.com/v1`, `v1beta` do Gemini ou host Ollama). |
 | `FF_JOBS_LLM_API_KEY` | — | `None` | Chave de API prioritária que sobrepõe `OPENAI_API_KEY`, `GEMINI_API_KEY` ou `OLLAMA_API_KEY`. |
 | `FF_JOBS_LLM_TIMEOUT` | `--llm-timeout` (`build`) | `180.0` (connect: `15.0`) | *Timeout* de leitura HTTP em segundos para chamadas de extração e síntese no provedor LLM. |
-| `FF_JOBS_LLM_THINKING_LEVEL` | — | `LOW` | Nível de raciocínio dos modelos Gemini 4 (`LOW`, `MEDIUM`, `HIGH`, `XHIGH` ou `OFF` para omitir `thinkingConfig`). |
+| `FF_JOBS_LLM_THINKING_LEVEL` | — | `LOW` | Nível de raciocínio dos modelos Gemini Helium/Hydrogen/3.8 (`LOW`, `MEDIUM`, `HIGH`, `XHIGH` ou `OFF` para omitir `thinkingConfig`). |
 | `ANTHROPIC_API_KEY` | — | `None` | Chave da API Anthropic Claude (`CLAUDE_API_KEY` também é aceita; versão configurável por `ANTHROPIC_VERSION`). |
 | `GEMINI_API_KEY` | — | `None` | Chave da API Google Gemini (`GOOGLE_API_KEY` também é aceita como *fallback*). |
 | `OPENAI_API_KEY` | — | `None` | Chave Bearer para API da OpenAI ou endpoints compatíveis com `/chat/completions`. |
@@ -606,7 +608,7 @@ tests/test_cli.py::test_ollama_models_discovery_and_cli_build_local_and_cloud PA
 ```
 
 > [!TIP]
-> Quando você utiliza `--provider gemini` sem fixar `--model` (nem `FF_JOBS_LLM_MODEL`), o cliente tenta automaticamente a cadeia `gemini-4-neon` $\to$ `gemini-4-carbon` $\to$ `gemini-4-hydrogen` $\to$ `gemini-3.8-flash` $\to$ `gemini-3.5-flash-lite` $\to$ `gemma-4-31b-it` $\to$ `gemma-4-26b-a4b-it`, saltando sem espera adicional modelos que retornem `HTTP 404` ou cota zerada (`limit: 0` / `PerDay`).
+> Quando você utiliza `--provider gemini` sem fixar `--model` (nem `FF_JOBS_LLM_MODEL`), o cliente tenta automaticamente a cadeia `gemini-helium` $\to$ `gemini-4-hydrogen` $\to$ `gemini-3.8-flash` $\to$ `gemini-3.5-flash-lite` $\to$ `gemma-4-31b-it` $\to$ `gemma-4-26b-a4b-it`, saltando sem espera adicional modelos que retornem `HTTP 404` ou cota zerada (`limit: 0` / `PerDay`).
 
 Para cada vaga aprovada em `READY_TO_APPLY`, o diretório `output/<slug>/` conterá:
 
@@ -703,18 +705,18 @@ Todo PDF promovido para `READY_TO_APPLY` é acompanhado por um relatório JSON d
     "extract_job_spec": {
       "stage": "extract_job_spec",
       "provider": "gemini",
-      "requested_model": "gemini-4-neon",
-      "actual_model": "gemini-4-carbon",
+      "requested_model": "gemini-helium",
+      "actual_model": "gemini-4-hydrogen",
       "fallback_used": true,
-      "tried_models": ["gemini-4-neon", "gemini-4-carbon"]
+      "tried_models": ["gemini-helium", "gemini-4-hydrogen"]
     },
     "synthesize_cv": {
       "stage": "synthesize_cv",
       "provider": "gemini",
-      "requested_model": "gemini-4-neon",
-      "actual_model": "gemini-4-hydrogen",
+      "requested_model": "gemini-helium",
+      "actual_model": "gemini-3.8-flash",
       "fallback_used": true,
-      "tried_models": ["gemini-4-carbon", "gemini-4-hydrogen"]
+      "tried_models": ["gemini-4-hydrogen", "gemini-3.8-flash"]
     }
   },
   "gates": [
@@ -892,6 +894,8 @@ Todas as decisões estruturais e *trade-offs* de engenharia do projeto estão do
 * [ADR-0012: Auditoria Estruturada de Descartes e Diagnóstico do Cutoff em SQLite](docs/adr/0012-auditoria-estruturada-de-descartes-e-diagnostico-do-cutoff-em-sqlite.md)
 * [ADR-0013: Relatório Analítico de Vagas Ignoradas, Near-Misses e Política Anti-Alucinação](docs/adr/0013-relatorio-analitico-de-vagas-ignoradas-near-misses-e-politica-anti-alucinacao.md)
 * [ADR-0014: Reavaliação Local Determinística do Cutoff e Proteção de Decisão Humana](docs/adr/0014-reavaliacao-local-deterministica-do-cutoff-e-protecao-de-decisao-humana.md)
+* [ADR-0015: Gestão e Enriquecimento de Vagas Externas](docs/adr/0015-gestao-e-enriquecimento-de-vagas-externas.md)
+* [ADR-0016: Cadeia de Modelos LLM Enxuta para Geração de Currículo e Extração de Vagas](docs/adr/0016-cadeia-de-modelos-llm-enxuta-para-geracao-de-cv.md)
 
 ### Roteiros Operacionais e Referências Internas
 
