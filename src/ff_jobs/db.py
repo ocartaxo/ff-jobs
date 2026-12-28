@@ -16,14 +16,19 @@ from uuid import uuid4
 from ff_jobs.salary import format_monthly_salary_values
 from ff_jobs.schemas import (
     ApplicationStage,
+    CollectionMethod,
     CutoffDetails,
     DismissReasonCode,
     DismissSource,
     EmailCategory,
     EmailClassification,
+    ExternalJobRemote,
     JobSpec,
     RawEmailEnvelope,
     SalaryInfo,
+    external_slug_from_id,
+    strip_nul_bytes,
+    validate_uuid4,
 )
 
 
@@ -98,6 +103,9 @@ class JobRecord:
     dismiss_reason_code: str | None = None
     cutoff_details_json: str | None = None
     job_spec_json: str | None = None
+    source: str = "catalog"
+    external_id: str | None = None
+    enriched_at: str | None = None
 
     def format_monthly_salary(self) -> str:
         """Formata a faixa salarial mensal persistida nas colunas ortogonais do SQLite."""
@@ -138,6 +146,21 @@ class RefreshJobResult:
     updated: bool
     content_changed: bool
     ready_content_changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalSyncResult:
+    """Resultado atômico do upsert de esqueleto externo e fila de enriquecimento."""
+
+    slug: str
+    external_id: str
+    created: bool
+    updated_remote: bool
+    synced_applied: bool
+    remote_closed: bool
+    enqueued: bool
+    requeued_link_changed: bool
+    queue_state: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +222,17 @@ _APPLICATION_STAGES_SQL = ", ".join(f"'{stage.value}'" for stage in ApplicationS
 _EMAIL_CATEGORIES_SQL = ", ".join(f"'{category.value}'" for category in EmailCategory)
 _DISMISS_SOURCES_SQL = ", ".join(f"'{src.value}'" for src in DismissSource)
 _DISMISS_REASON_CODES_SQL = ", ".join(f"'{code.value}'" for code in DismissReasonCode)
+_COLLECTION_METHODS_SQL = (
+    "'greenhouse_api', 'lever_api', 'ashby_api', 'jsonld', 'opengraph', 'manual'"
+)
+_EXTERNAL_STAGE_ORDER: dict[ApplicationStage, int] = {
+    ApplicationStage.APPLIED_CONFIRMED: 1,
+    ApplicationStage.ASSESSMENT: 2,
+    ApplicationStage.INTERVIEW: 3,
+    ApplicationStage.OFFER: 4,
+    ApplicationStage.REJECTED: 5,
+    ApplicationStage.WITHDRAWN: 6,
+}
 
 TABLES_SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS jobs (
@@ -245,7 +279,30 @@ CREATE TABLE IF NOT EXISTS jobs (
     dismiss_reason_code TEXT
         CHECK (dismiss_reason_code IS NULL OR dismiss_reason_code IN ({_DISMISS_REASON_CODES_SQL})),
     cutoff_details_json TEXT,
-    job_spec_json TEXT
+    job_spec_json TEXT,
+    source TEXT NOT NULL DEFAULT 'catalog'
+        CHECK (source IN ('catalog', 'rebase_external')),
+    external_id TEXT,
+    enriched_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS external_enrichment_queue (
+    job_slug          TEXT PRIMARY KEY REFERENCES jobs(slug) ON DELETE CASCADE,
+    url               TEXT CHECK (url IS NULL OR length(trim(url)) > 0),
+    state             TEXT NOT NULL DEFAULT 'PENDING'
+                      CHECK (state IN ('PENDING', 'DONE', 'NEEDS_MANUAL', 'FAILED')),
+    attempts          INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    next_retry_at     TEXT,
+    collection_method TEXT
+                      CHECK (
+                          collection_method IS NULL
+                          OR collection_method IN ({_COLLECTION_METHODS_SQL})
+                      ),
+    last_error        TEXT,
+    updated_at        TEXT NOT NULL,
+    completed_at      TEXT,
+    lease_owner       TEXT,
+    lease_expires_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_sync_state (
@@ -308,6 +365,16 @@ CREATE INDEX IF NOT EXISTS idx_jobs_stage
 
 CREATE INDEX IF NOT EXISTS idx_jobs_dismiss_source
     ON jobs (dismiss_source);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_external_id
+    ON jobs (external_id)
+    WHERE external_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_source_enriched
+    ON jobs (source, enriched_at);
+
+CREATE INDEX IF NOT EXISTS idx_enrich_queue_state_retry
+    ON external_enrichment_queue (state, next_retry_at);
 
 CREATE INDEX IF NOT EXISTS idx_email_messages_thread_root
     ON email_messages (thread_root_id);
@@ -383,6 +450,9 @@ _OPTIONAL_JOB_COLUMNS: tuple[str, ...] = (
     "dismiss_reason_code",
     "cutoff_details_json",
     "job_spec_json",
+    "source",
+    "external_id",
+    "enriched_at",
 )
 
 
@@ -395,6 +465,8 @@ def _jobs_select_sql(conn: sqlite3.Connection) -> str:
     for col in _OPTIONAL_JOB_COLUMNS:
         if col in existing:
             projected.append(col)
+        elif col == "source":
+            projected.append("'catalog' AS source")
         else:
             projected.append(f"NULL AS {col}")
     return ", ".join(projected)
@@ -473,6 +545,9 @@ def _row_to_job_record(row: sqlite3.Row) -> JobRecord:
         dismiss_reason_code=_opt_row_str(row, row_keys, "dismiss_reason_code"),
         cutoff_details_json=_opt_row_str(row, row_keys, "cutoff_details_json"),
         job_spec_json=_opt_row_str(row, row_keys, "job_spec_json"),
+        source=_opt_row_str(row, row_keys, "source") or "catalog",
+        external_id=_opt_row_str(row, row_keys, "external_id"),
+        enriched_at=_opt_row_str(row, row_keys, "enriched_at"),
     )
 
 
@@ -563,8 +638,13 @@ class JobRepository:
     def _now_iso(self) -> str:
         return self._clock().isoformat()
 
-    def _open_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_target, uri=self._use_uri, timeout=10.0)
+    def _open_connection(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self._db_target,
+            uri=self._use_uri,
+            timeout=10.0,
+            isolation_level=isolation_level,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
@@ -578,6 +658,22 @@ class JobRepository:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Abre transação `BEGIN IMMEDIATE` serializando escritas concorrentes no SQLite WAL."""
+        conn = self._open_connection(isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
         finally:
             conn.close()
 
@@ -648,6 +744,34 @@ class JobRepository:
                 if audit_text_col not in job_columns:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {audit_text_col} TEXT")
 
+            if "source" not in job_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE jobs
+                    ADD COLUMN source TEXT NOT NULL DEFAULT 'catalog'
+                        CHECK (source IN ('catalog', 'rebase_external'))
+                    """
+                )
+            if "external_id" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN external_id TEXT")
+            if "enriched_at" not in job_columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN enriched_at TEXT")
+
+            queue_columns = {
+                str(row["name"])
+                for row in conn.execute(
+                    "PRAGMA table_info('external_enrichment_queue');"
+                ).fetchall()
+            }
+            if "lease_owner" not in queue_columns:
+                conn.execute(
+                    "ALTER TABLE external_enrichment_queue ADD COLUMN lease_owner TEXT"
+                )
+            if "lease_expires_at" not in queue_columns:
+                conn.execute(
+                    "ALTER TABLE external_enrichment_queue ADD COLUMN lease_expires_at TEXT"
+                )
+
             conn.executescript(INDEXES_SCHEMA_SQL)
 
     def get_job(self, slug: str) -> JobRecord | None:
@@ -657,6 +781,17 @@ class JobRepository:
             row = conn.execute(
                 f"SELECT {cols_sql} FROM jobs WHERE slug = ?",
                 (slug,),
+            ).fetchone()
+        return _row_to_job_record(row) if row is not None else None
+
+    def get_job_by_external_id(self, external_id: str) -> JobRecord | None:
+        """Busca uma vaga externa pelo UUID v4 `external_id`, ou retorna `None`."""
+        clean_id = validate_uuid4(external_id)
+        with self.transaction() as conn:
+            cols_sql = _jobs_select_sql(conn)
+            row = conn.execute(
+                f"SELECT {cols_sql} FROM jobs WHERE external_id = ?",
+                (clean_id,),
             ).fetchone()
         return _row_to_job_record(row) if row is not None else None
 
@@ -892,7 +1027,11 @@ class JobRepository:
             return self._require_job_in_tx(conn, clean_slug)
 
     def list_pending_for_build(self, limit: int, max_attempts: int = 3) -> list[JobRecord]:
-        """Lista vagas elegíveis para build (`NEW`, `dismissed = 0`, `attempts < max_attempts`)."""
+        """Lista vagas elegíveis para build (`NEW`, `dismissed = 0`, `attempts < max_attempts`).
+
+        Exclui vagas externas não enriquecidas (`source = 'rebase_external'` com
+        `enriched_at IS NULL`) ou sem `description_md`/`description` útil (`RF-INT-001`).
+        """
         if limit < 0:
             raise ValueError("O parâmetro 'limit' deve ser >= 0.")
         if max_attempts < 1:
@@ -901,7 +1040,16 @@ class JobRepository:
             return []
 
         with self.transaction() as conn:
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info('jobs');").fetchall()
+            }
             cols_sql = _jobs_select_sql(conn)
+            extra_filter = (
+                "AND NOT (source = 'rebase_external' AND enriched_at IS NULL)"
+                if ("source" in existing_cols and "enriched_at" in existing_cols)
+                else ""
+            )
             rows = conn.execute(
                 f"""
                 SELECT {cols_sql}
@@ -909,12 +1057,29 @@ class JobRepository:
                 WHERE status = 'NEW'
                   AND dismissed = 0
                   AND attempts < ?
+                  {extra_filter}
                 ORDER BY COALESCE(published_at, '') DESC, created_at ASC, slug ASC
-                LIMIT ?
                 """,
-                (max_attempts, limit),
+                (max_attempts,),
             ).fetchall()
-        return [_row_to_job_record(row) for row in rows]
+
+        eligible: list[JobRecord] = []
+        for row in rows:
+            rec = _row_to_job_record(row)
+            if rec.source == "rebase_external":
+                if not rec.enriched_at:
+                    continue
+                desc_text = str(
+                    rec.raw_payload.get("description_md")
+                    or rec.raw_payload.get("description")
+                    or ""
+                ).strip()
+                if not desc_text:
+                    continue
+            eligible.append(rec)
+            if len(eligible) >= limit:
+                break
+        return eligible
 
     def mark_ready_to_apply(
         self,
@@ -1353,11 +1518,459 @@ class JobRepository:
                     dismiss_reason_code=rec.dismiss_reason_code,
                     cutoff_details_json=rec.cutoff_details_json,
                     job_spec_json=rec.job_spec_json,
+                    source=rec.source,
+                    external_id=rec.external_id,
+                    enriched_at=rec.enriched_at,
                     duplicate_apply_url=bool(peers),
                     duplicate_slugs=peers,
                 )
             )
         return queue
+
+    def upsert_external_skeleton(
+        self,
+        remote: ExternalJobRemote,
+        *,
+        allow_refresh_ready_closed: bool = False,
+        enqueue: bool = True,
+        enqueue_http_only: bool = False,
+    ) -> ExternalSyncResult:
+        """Insere ou atualiza registro-esqueleto externo e fila em transação `BEGIN IMMEDIATE`.
+
+        Preserva dados locais enriquecidos (`description_md`, `location`, `hiring_models`,
+        `skills`, `salary_*`, `enriched_at`), decisões manuais e estados `READY_TO_APPLY`/`APPLIED`.
+        """
+        ext_id = validate_uuid4(remote.id)
+        slug = external_slug_from_id(ext_id)
+        now = self._now_iso()
+
+        clean_company = strip_nul_bytes(remote.empresa).strip()
+        clean_title = strip_nul_bytes(remote.cargo).strip()
+        clean_link = (
+            strip_nul_bytes(remote.link).strip()
+            if remote.link is not None and remote.link.strip()
+            else ""
+        )
+        clean_rebase_url = strip_nul_bytes(remote.url_da_ficha).strip()
+
+        remote_block: dict[str, Any] = {
+            "etapa": remote.etapa,
+            "desfecho": remote.desfecho,
+            "salario_do_processo": remote.salario_do_processo,
+            "titulo_do_processo": remote.titulo_do_processo,
+            "fixada": remote.fixada,
+            "url_da_ficha": clean_rebase_url,
+            "proximo_passo": remote.proximo_passo,
+            "prazo": remote.prazo,
+            "vez": remote.vez,
+            "ultima_atividade_em": remote.ultima_atividade_em,
+            "historico": remote.historico,
+            "contatos": remote.contatos,
+        }
+
+        has_applied = remote.has_applied_history()
+        remote_stage = remote.resolve_remote_stage()
+        is_applied_stage = remote.etapa in ("aplicada", "processo", "oferta") or (
+            remote.etapa == "encerrada" and has_applied
+        )
+        is_closed_unapplied = remote.etapa == "encerrada" and not has_applied
+
+        should_enqueue_url = bool(clean_link) and (
+            not enqueue_http_only
+            or clean_link.lower().startswith(("http://", "https://"))
+        )
+
+        with self.immediate_transaction() as conn:
+            cols_sql = _jobs_select_sql(conn)
+            existing_row = conn.execute(
+                f"SELECT {cols_sql} FROM jobs WHERE external_id = ? OR slug = ? LIMIT 1",
+                (ext_id, slug),
+            ).fetchone()
+
+            created = existing_row is None
+            updated_remote = False
+            synced_applied = False
+            remote_closed = False
+            enqueued = False
+            requeued_link_changed = False
+
+            if existing_row is None:
+                initial_status = (
+                    JobStatus.APPLIED.value if is_applied_stage else JobStatus.NEW.value
+                )
+                initial_applied_at = now if is_applied_stage else None
+                if is_applied_stage:
+                    synced_applied = True
+                initial_dismissed = 1 if is_closed_unapplied else 0
+                initial_dismiss_source = DismissSource.REMOTE.value if is_closed_unapplied else None
+                initial_dismiss_reason = (
+                    DismissReasonCode.REMOTE_CLOSED.value if is_closed_unapplied else None
+                )
+                initial_last_error = (
+                    "Vaga externa encerrada no Rebase" if is_closed_unapplied else None
+                )
+                if is_closed_unapplied:
+                    remote_closed = True
+
+                skeleton_payload: dict[str, Any] = {
+                    "slug": slug,
+                    "source": "rebase_external",
+                    "external_id": ext_id,
+                    "title": clean_title,
+                    "company": {"name": clean_company} if clean_company else "",
+                    "apply_url": clean_link,
+                    "_remote": remote_block,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        slug, company, title, apply_url, rebase_url, salary,
+                        hiring_models, published_at, raw_payload, status,
+                        attempts, last_error, dismissed, created_at, applied_at,
+                        updated_at, stage, stage_updated_at,
+                        dismiss_source, dismiss_reason_code,
+                        source, external_id, enriched_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, 0, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, 'rebase_external', ?, NULL
+                    )
+                    """,
+                    (
+                        slug,
+                        clean_company,
+                        clean_title,
+                        clean_link,
+                        clean_rebase_url,
+                        json.dumps(["nao-informado"], ensure_ascii=False),
+                        json.dumps(skeleton_payload, ensure_ascii=False),
+                        initial_status,
+                        initial_last_error,
+                        initial_dismissed,
+                        now,
+                        initial_applied_at,
+                        now,
+                        remote_stage.value if remote_stage is not None else None,
+                        now if remote_stage is not None else None,
+                        initial_dismiss_source,
+                        initial_dismiss_reason,
+                        ext_id,
+                    ),
+                )
+            else:
+                current = _row_to_job_record(existing_row)
+                slug = current.slug
+                new_company = clean_company if clean_company else current.company
+                new_title = clean_title if clean_title else current.title
+                new_apply_url = clean_link if remote.link is not None else ""
+                # Se remote.link veio None em edição parcial? `ExternalJobRemote` vem de resposta
+                # completa do Rebase (GET/PUT), onde `link: null` representa ausência real de link.
+                new_rebase_url = clean_rebase_url if clean_rebase_url else current.rebase_url
+
+                merged_payload = dict(current.raw_payload)
+                merged_payload["slug"] = slug
+                merged_payload["source"] = "rebase_external"
+                merged_payload["external_id"] = ext_id
+                if new_company:
+                    if isinstance(merged_payload.get("company"), dict):
+                        comp_dict = dict(merged_payload["company"])
+                        comp_dict["name"] = new_company
+                        merged_payload["company"] = comp_dict
+                    else:
+                        merged_payload["company"] = {"name": new_company}
+                if new_title:
+                    merged_payload["title"] = new_title
+                merged_payload["apply_url"] = new_apply_url
+                merged_payload["_remote"] = remote_block
+
+                new_status = current.status.value
+                new_applied_at = current.applied_at
+                if is_applied_stage and current.status != JobStatus.APPLIED:
+                    new_status = JobStatus.APPLIED.value
+                    new_applied_at = current.applied_at or now
+                    synced_applied = True
+
+                new_stage = current.stage
+                new_stage_updated_at = current.stage_updated_at
+                if remote_stage is not None:
+                    if new_stage is None or (
+                        _EXTERNAL_STAGE_ORDER.get(remote_stage, 0)
+                        > _EXTERNAL_STAGE_ORDER.get(new_stage, 0)
+                    ):
+                        new_stage = remote_stage
+                        new_stage_updated_at = now
+
+                new_dismissed = current.dismissed
+                new_dismiss_source = current.dismiss_source
+                new_dismiss_reason = current.dismiss_reason_code
+                new_last_error = current.last_error
+                if is_closed_unapplied:
+                    eligible_close = current.status == JobStatus.NEW or (
+                        current.status == JobStatus.READY_TO_APPLY and allow_refresh_ready_closed
+                    )
+                    if (
+                        eligible_close
+                        and current.dismiss_source != DismissSource.MANUAL.value
+                        and not current.dismissed
+                    ):
+                        new_dismissed = True
+                        new_dismiss_source = DismissSource.REMOTE.value
+                        new_dismiss_reason = DismissReasonCode.REMOTE_CLOSED.value
+                        new_last_error = "Vaga externa encerrada no Rebase"
+                        remote_closed = True
+
+                changed = (
+                    new_company != current.company
+                    or new_title != current.title
+                    or new_apply_url != current.apply_url
+                    or new_rebase_url != current.rebase_url
+                    or merged_payload != current.raw_payload
+                    or new_status != current.status.value
+                    or new_stage != current.stage
+                    or new_dismissed != current.dismissed
+                    or new_dismiss_source != current.dismiss_source
+                    or current.source != "rebase_external"
+                    or current.external_id != ext_id
+                )
+                if changed:
+                    updated_remote = True
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET company = ?,
+                            title = ?,
+                            apply_url = ?,
+                            rebase_url = ?,
+                            raw_payload = ?,
+                            status = ?,
+                            applied_at = ?,
+                            stage = ?,
+                            stage_updated_at = ?,
+                            dismissed = ?,
+                            dismiss_source = ?,
+                            dismiss_reason_code = ?,
+                            last_error = ?,
+                            source = 'rebase_external',
+                            external_id = ?,
+                            updated_at = ?
+                        WHERE slug = ?
+                        """,
+                        (
+                            new_company,
+                            new_title,
+                            new_apply_url,
+                            new_rebase_url,
+                            json.dumps(merged_payload, ensure_ascii=False),
+                            new_status,
+                            new_applied_at,
+                            new_stage.value if new_stage is not None else None,
+                            new_stage_updated_at,
+                            1 if new_dismissed else 0,
+                            new_dismiss_source,
+                            new_dismiss_reason,
+                            new_last_error,
+                            ext_id,
+                            now,
+                            slug,
+                        ),
+                    )
+
+            queue_row = conn.execute(
+                "SELECT url, state FROM external_enrichment_queue WHERE job_slug = ?",
+                (slug,),
+            ).fetchone()
+            final_queue_state: str | None = (
+                str(queue_row["state"]) if queue_row is not None else None
+            )
+
+            if queue_row is None:
+                if enqueue and should_enqueue_url:
+                    conn.execute(
+                        """
+                        INSERT INTO external_enrichment_queue (
+                            job_slug, url, state, attempts, next_retry_at,
+                            collection_method, last_error, updated_at, completed_at,
+                            lease_owner, lease_expires_at
+                        ) VALUES (?, ?, 'PENDING', 0, NULL, NULL, NULL, ?, NULL, NULL, NULL)
+                        """,
+                        (slug, clean_link, now),
+                    )
+                    enqueued = True
+                    final_queue_state = "PENDING"
+            else:
+                old_url = str(queue_row["url"]) if queue_row["url"] is not None else None
+                old_state = str(queue_row["state"])
+                if clean_link:
+                    if old_url != clean_link and enqueue and should_enqueue_url:
+                        conn.execute(
+                            """
+                            UPDATE external_enrichment_queue
+                            SET url = ?,
+                                state = 'PENDING',
+                                attempts = 0,
+                                next_retry_at = NULL,
+                                last_error = NULL,
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                updated_at = ?
+                            WHERE job_slug = ?
+                            """,
+                            (clean_link, now, slug),
+                        )
+                        enqueued = True
+                        requeued_link_changed = True
+                        final_queue_state = "PENDING"
+                else:
+                    if old_state == "PENDING":
+                        conn.execute(
+                            """
+                            UPDATE external_enrichment_queue
+                            SET url = NULL,
+                                state = 'NEEDS_MANUAL',
+                                last_error = 'Link removido remotamente; use --jd-file/--jd-stdin.',
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                updated_at = ?
+                            WHERE job_slug = ?
+                            """,
+                            (now, slug),
+                        )
+                        final_queue_state = "NEEDS_MANUAL"
+                    elif old_url is not None:
+                        conn.execute(
+                            """
+                            UPDATE external_enrichment_queue
+                            SET url = NULL,
+                                updated_at = ?
+                            WHERE job_slug = ?
+                            """,
+                            (now, slug),
+                        )
+
+        return ExternalSyncResult(
+            slug=slug,
+            external_id=ext_id,
+            created=created,
+            updated_remote=updated_remote,
+            synced_applied=synced_applied,
+            remote_closed=remote_closed,
+            enqueued=enqueued,
+            requeued_link_changed=requeued_link_changed,
+            queue_state=final_queue_state,
+        )
+
+    def apply_external_enrichment(
+        self,
+        job_slug: str,
+        *,
+        enriched_payload: Mapping[str, Any],
+        collection_method: CollectionMethod,
+        salary_info: SalaryInfo | None = None,
+        hiring_models: Sequence[str] | None = None,
+        apply_url: str | None = None,
+        published_at: str | None = None,
+        salary_raw: str | None = None,
+        title: str | None = None,
+        company: str | None = None,
+        url_for_queue: str | None = None,
+    ) -> JobRecord:
+        """Grava enriquecimento em `jobs` e marca fila `DONE` na mesma transação ACID."""
+        now = self._now_iso()
+        clean_payload = dict(enriched_payload)
+        clean_models = list(hiring_models) if hiring_models else ["nao-informado"]
+        clean_url_queue = (
+            strip_nul_bytes(url_for_queue).strip()
+            if url_for_queue is not None and url_for_queue.strip()
+            else None
+        )
+
+        with self.immediate_transaction() as conn:
+            current = self._require_job_in_tx(conn, job_slug)
+            final_company = (
+                current.company
+                if current.company.strip()
+                else strip_nul_bytes(company or "").strip()
+            )
+            final_title = (
+                current.title
+                if current.title.strip()
+                else strip_nul_bytes(title or "").strip()
+            )
+            final_apply_url = (
+                current.apply_url
+                if current.apply_url.strip()
+                else strip_nul_bytes(apply_url or "").strip()
+            )
+            final_published_at = published_at or current.published_at
+            final_salary_raw = salary_raw if salary_raw is not None else current.salary
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET company = ?,
+                    title = ?,
+                    apply_url = ?,
+                    salary = ?,
+                    hiring_models = ?,
+                    published_at = ?,
+                    raw_payload = ?,
+                    salary_source = ?,
+                    salary_country = ?,
+                    salary_currency = ?,
+                    salary_monthly_min = ?,
+                    salary_monthly_max = ?,
+                    salary_confidence = ?,
+                    salary_rationale = ?,
+                    enriched_at = ?,
+                    updated_at = ?
+                WHERE slug = ?
+                """,
+                (
+                    final_company,
+                    final_title,
+                    final_apply_url,
+                    final_salary_raw,
+                    json.dumps(clean_models, ensure_ascii=False),
+                    final_published_at,
+                    json.dumps(clean_payload, ensure_ascii=False),
+                    salary_info.source if salary_info else None,
+                    salary_info.country if salary_info else None,
+                    salary_info.currency if salary_info else None,
+                    salary_info.monthly_min if salary_info else None,
+                    salary_info.monthly_max if salary_info else None,
+                    salary_info.confidence if salary_info else None,
+                    salary_info.rationale if salary_info else None,
+                    now,
+                    now,
+                    job_slug,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO external_enrichment_queue (
+                    job_slug, url, state, attempts, next_retry_at,
+                    collection_method, last_error, updated_at, completed_at,
+                    lease_owner, lease_expires_at
+                ) VALUES (?, ?, 'DONE', 0, NULL, ?, NULL, ?, ?, NULL, NULL)
+                ON CONFLICT(job_slug) DO UPDATE SET
+                    url = COALESCE(excluded.url, external_enrichment_queue.url),
+                    state = 'DONE',
+                    next_retry_at = NULL,
+                    collection_method = excluded.collection_method,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at,
+                    completed_at = excluded.completed_at,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL
+                """,
+                (
+                    job_slug,
+                    clean_url_queue,
+                    collection_method,
+                    now,
+                    now,
+                ),
+            )
+            return self._require_job_in_tx(conn, job_slug)
 
     def mark_applied(self, slug: str, *, allow_from_new: bool = False) -> JobRecord:
         """Transiciona `READY_TO_APPLY` -> `APPLIED` (ou `NEW` -> `APPLIED` se `allow_from_new`)."""

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Final, Literal
+from typing import Annotated, Any, Final, Literal
+from uuid import UUID
 
 from pydantic import (
     AfterValidator,
@@ -936,3 +939,574 @@ class RejectedReport(StrictSchema):
     near_misses: list[NearMissJob] = Field(default_factory=list)
     items: list[RejectedJobEntry] = Field(default_factory=list)
     computed_at: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Contratos de Vagas Externas e Fila de Enriquecimento (v0.2.0)
+# ---------------------------------------------------------------------------
+
+MAX_PROXIMO_PASSO_CHARS: Final[int] = 200
+MAX_SALARIO_PROCESSO_CHARS: Final[int] = 120
+MAX_EXTERNAL_CONTACTS: Final[int] = 10
+MAX_CONTACT_NAME_CHARS: Final[int] = 120
+MAX_CONTACT_ROLE_CHARS: Final[int] = 120
+MAX_CONTACT_EMAIL_CHARS: Final[int] = 254
+
+# Constantes conservadoras para TBD-01 (sujeitas a validação com OpenAPI oficial)
+MAX_EXTERNAL_EMPRESA_CHARS: Final[int] = 200
+MAX_EXTERNAL_CARGO_CHARS: Final[int] = 200
+MAX_EXTERNAL_TITULO_PROCESSO_CHARS: Final[int] = 200
+MAX_EXTERNAL_LINK_CHARS: Final[int] = 2048
+MAX_EXTERNAL_NOTA_CHARS: Final[int] = 4000
+MAX_EXTERNAL_TIPO_CHARS: Final[int] = 80
+MAX_EXTERNAL_DESFECHO_CHARS: Final[int] = 80
+
+# Constantes isoladas para TBD-02 (mapeamento de desfecho remoto -> ApplicationStage)
+REJECTION_DESFECHOS: Final[frozenset[str]] = frozenset(
+    {
+        "rejeitada",
+        "rejeitado",
+        "reprovada",
+        "reprovado",
+        "recusada",
+        "recusado",
+        "rejected",
+        "declined",
+        "nao-selecionado",
+        "nao-selecionada",
+        "eliminado",
+        "eliminada",
+    }
+)
+WITHDRAWN_DESFECHOS: Final[frozenset[str]] = frozenset(
+    {
+        "desistencia",
+        "desistiu",
+        "retirada",
+        "retirado",
+        "withdrawn",
+        "cancelada-pelo-candidato",
+    }
+)
+
+EXTERNAL_CLEARABLE_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "prazo",
+        "vez",
+        "salario_do_processo",
+        "titulo_do_processo",
+        "proximo_passo",
+    }
+)
+FORBIDDEN_EXTERNAL_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "local",
+        "modelo",
+        "descricao",
+        "skills",
+        "versao_do_cv",
+        "nota",
+    }
+)
+
+JobSource = Literal["catalog", "rebase_external"]
+EnrichmentState = Literal["PENDING", "DONE", "NEEDS_MANUAL", "FAILED"]
+CollectionMethod = Literal[
+    "greenhouse_api",
+    "lever_api",
+    "ashby_api",
+    "jsonld",
+    "opengraph",
+    "manual",
+]
+RemoteStage = Literal["guardada", "aplicada", "processo", "oferta", "encerrada"]
+RemoteTurn = Literal["minha", "empresa"]
+
+
+def strip_nul_bytes(value: str) -> str:
+    """Remove bytes NUL (`\\u0000`) antes de persistência ou comparação."""
+    return value.replace("\x00", "")
+
+
+def _reject_nul(value: str, field_name: str) -> str:
+    if "\x00" in value:
+        raise ValueError(f"O campo '{field_name}' não pode conter caractere NUL (\\u0000).")
+    return value
+
+
+def _normalize_desfecho_token(raw: str | None) -> str:
+    if not raw:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", raw.strip().lower())
+    ascii_str = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[\s_]+", "-", ascii_str).strip("-")
+
+
+def validate_uuid4(value: str) -> str:
+    """Valida que `value` é um UUID versão 4 estrito e retorna lowercase canônico."""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("UUID v4 não pode ser vazio.")
+    try:
+        parsed = UUID(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Identificador inválido (esperado UUID v4): {value!r}") from exc
+    if parsed.version != 4 or str(parsed) != cleaned.lower():
+        raise ValueError(f"Identificador deve ser UUID versão 4 canônico: {value!r}")
+    return str(parsed)
+
+
+def external_slug_from_id(external_id: str) -> str:
+    """Converte UUID v4 remoto no slug local canônico `'ext-<uuid-lowercase>'`."""
+    return f"ext-{validate_uuid4(external_id)}"
+
+
+class ExternalContactInput(StrictSchema):
+    """Contato do processo seletivo enviado em `PUT /api/v1/eu/externas/{id}`."""
+
+    nome: NonBlankStr
+    cargo: str | None = None
+    email: str | None = None
+    principal: StrictBool = False
+
+    @field_validator("nome")
+    @classmethod
+    def _validate_nome(cls, value: str) -> str:
+        _reject_nul(value, "contatos.nome")
+        if len(value) > MAX_CONTACT_NAME_CHARS:
+            raise ValueError(
+                f"Nome de contato excede {MAX_CONTACT_NAME_CHARS} caracteres."
+            )
+        return value
+
+    @field_validator("cargo")
+    @classmethod
+    def _validate_cargo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _reject_nul(value, "contatos.cargo")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > MAX_CONTACT_ROLE_CHARS:
+            raise ValueError(
+                f"Cargo de contato excede {MAX_CONTACT_ROLE_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _reject_nul(value, "contatos.email")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > MAX_CONTACT_EMAIL_CHARS:
+            raise ValueError(
+                f"E-mail de contato excede {MAX_CONTACT_EMAIL_CHARS} caracteres."
+            )
+        if "@" not in cleaned or " " in cleaned:
+            raise ValueError(f"E-mail de contato inválido: {cleaned!r}")
+        return cleaned
+
+
+class ExternalJobUpsertPayload(StrictSchema):
+    """Payload estrito aceito por `PUT /api/v1/eu/externas/{id}` (sem `versao_do_cv`)."""
+
+    link: str | None = None
+    empresa: str | None = None
+    cargo: str | None = None
+    etapa: RemoteStage | None = None
+    nota_no_historico: str | None = None
+    data_do_evento: str | None = None
+    tipo: str | None = None
+    desfecho: str | None = None
+    proximo_passo: str | None = None
+    prazo: str | None = None
+    vez: RemoteTurn | None = None
+    salario_do_processo: str | None = None
+    titulo_do_processo: str | None = None
+    contatos: list[ExternalContactInput] | None = None
+    fixada: StrictBool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_forbidden_and_ambiguous_keys(cls, data: object) -> object:
+        if isinstance(data, Mapping):
+            forbidden_found = sorted(
+                key for key in FORBIDDEN_EXTERNAL_PAYLOAD_KEYS if key in data
+            )
+            if "nota" in data and "nota_no_historico" in data:
+                raise ValueError(
+                    "Não envie 'nota' e 'nota_no_historico' simultaneamente; "
+                    "use exclusivamente 'nota_no_historico'."
+                )
+            if forbidden_found:
+                raise ValueError(
+                    "Campo(s) proibido(s) para PUT /api/v1/eu/externas/{id}: "
+                    f"{', '.join(forbidden_found)}."
+                )
+        return data
+
+    @field_validator(
+        "link",
+        "empresa",
+        "cargo",
+        "nota_no_historico",
+        "data_do_evento",
+        "tipo",
+        "desfecho",
+        "proximo_passo",
+        "prazo",
+        "salario_do_processo",
+        "titulo_do_processo",
+    )
+    @classmethod
+    def _check_no_nul(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        _reject_nul(value, str(info.field_name))
+        return value
+
+    @field_validator("link")
+    @classmethod
+    def _validate_link(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("O campo 'link' não pode ser vazio; use None para limpar.")
+        if len(cleaned) > MAX_EXTERNAL_LINK_CHARS:
+            raise ValueError(
+                f"O campo 'link' excede {MAX_EXTERNAL_LINK_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("empresa")
+    @classmethod
+    def _validate_empresa(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_EMPRESA_CHARS:
+            raise ValueError(
+                f"O campo 'empresa' excede {MAX_EXTERNAL_EMPRESA_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("cargo")
+    @classmethod
+    def _validate_cargo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_CARGO_CHARS:
+            raise ValueError(
+                f"O campo 'cargo' excede {MAX_EXTERNAL_CARGO_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("nota_no_historico")
+    @classmethod
+    def _validate_nota(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_NOTA_CHARS:
+            raise ValueError(
+                f"O campo 'nota_no_historico' excede {MAX_EXTERNAL_NOTA_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("data_do_evento")
+    @classmethod
+    def _validate_data_do_evento(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        iso_norm = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
+        try:
+            datetime.fromisoformat(iso_norm)
+        except ValueError as exc:
+            raise ValueError(
+                f"Data/timestamp inválido para 'data_do_evento' (esperado ISO-8601): {value!r}"
+            ) from exc
+        return cleaned
+
+    @field_validator("tipo")
+    @classmethod
+    def _validate_tipo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_TIPO_CHARS:
+            raise ValueError(f"O campo 'tipo' excede {MAX_EXTERNAL_TIPO_CHARS} caracteres.")
+        return cleaned
+
+    @field_validator("desfecho")
+    @classmethod
+    def _validate_desfecho(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_DESFECHO_CHARS:
+            raise ValueError(
+                f"O campo 'desfecho' excede {MAX_EXTERNAL_DESFECHO_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("proximo_passo")
+    @classmethod
+    def _validate_proximo_passo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_PROXIMO_PASSO_CHARS:
+            raise ValueError(
+                f"O campo 'proximo_passo' excede {MAX_PROXIMO_PASSO_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("prazo")
+    @classmethod
+    def _validate_prazo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+            raise ValueError(f"O campo 'prazo' deve estar no formato YYYY-MM-DD: {value!r}")
+        try:
+            datetime.strptime(cleaned, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError(f"Data inexistente em 'prazo': {value!r}") from exc
+        return cleaned
+
+    @field_validator("salario_do_processo")
+    @classmethod
+    def _validate_salario_processo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_SALARIO_PROCESSO_CHARS:
+            raise ValueError(
+                f"O campo 'salario_do_processo' excede {MAX_SALARIO_PROCESSO_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("titulo_do_processo")
+    @classmethod
+    def _validate_titulo_processo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = _require_non_blank(value)
+        if len(cleaned) > MAX_EXTERNAL_TITULO_PROCESSO_CHARS:
+            raise ValueError(
+                "O campo 'titulo_do_processo' excede "
+                f"{MAX_EXTERNAL_TITULO_PROCESSO_CHARS} caracteres."
+            )
+        return cleaned
+
+    @field_validator("contatos")
+    @classmethod
+    def _validate_contatos(
+        cls, value: list[ExternalContactInput] | None
+    ) -> list[ExternalContactInput] | None:
+        if value is None:
+            return None
+        if len(value) > MAX_EXTERNAL_CONTACTS:
+            raise ValueError(
+                f"O campo 'contatos' aceita no máximo {MAX_EXTERNAL_CONTACTS} itens."
+            )
+        principals = sum(1 for item in value if item.principal)
+        if principals > 1:
+            raise ValueError(
+                "No máximo um contato pode ter 'principal=true' em 'contatos'."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_cross_field_rules(self) -> ExternalJobUpsertPayload:
+        if self.desfecho is not None and self.etapa != "encerrada":
+            raise ValueError(
+                "O campo 'desfecho' só é permitido quando 'etapa' for 'encerrada'."
+            )
+        return self
+
+
+class ExternalJobRemote(StrictSchema):
+    """Representação tipada de vaga externa retornada por `GET/PUT /api/v1/eu/externas`."""
+
+    id: NonBlankStr
+    empresa: str = ""
+    cargo: str = ""
+    link: str | None = None
+    etapa: str = "guardada"
+    desfecho: str | None = None
+    historico: list[dict[str, Any]] = Field(default_factory=list)
+    salario_do_processo: str | None = None
+    titulo_do_processo: str | None = None
+    fixada: StrictBool = False
+    contatos: list[dict[str, Any]] = Field(default_factory=list)
+    url_da_ficha: str = ""
+    ultima_atividade_em: str | None = None
+    proximo_passo: str | None = None
+    prazo: str | None = None
+    vez: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id_uuid4(cls, value: str) -> str:
+        return validate_uuid4(value)
+
+    @classmethod
+    def from_api_dict(cls, raw: Mapping[str, Any]) -> ExternalJobRemote:
+        """Constrói `ExternalJobRemote` tolerando campos adicionais da API remota."""
+        raw_id = str(raw.get("id") or "").strip()
+        raw_link = raw.get("link")
+        if raw_link is None:
+            raw_link = raw.get("url")
+        cleaned_link = (
+            str(raw_link).strip() if isinstance(raw_link, str) and raw_link.strip() else None
+        )
+
+        raw_cargo = raw.get("cargo")
+        if raw_cargo is None:
+            raw_cargo = raw.get("titulo") or raw.get("title") or ""
+
+        raw_hist = raw.get("historico")
+        hist_list = (
+            [dict(item) for item in raw_hist if isinstance(item, Mapping)]
+            if isinstance(raw_hist, list)
+            else []
+        )
+
+        raw_contatos = raw.get("contatos")
+        contatos_list = (
+            [dict(item) for item in raw_contatos if isinstance(item, Mapping)]
+            if isinstance(raw_contatos, list)
+            else []
+        )
+
+        return cls(
+            id=raw_id,
+            empresa=strip_nul_bytes(str(raw.get("empresa") or raw.get("company") or "")).strip(),
+            cargo=strip_nul_bytes(str(raw_cargo or "")).strip(),
+            link=strip_nul_bytes(cleaned_link) if cleaned_link else None,
+            etapa=str(raw.get("etapa") or "guardada").strip().lower(),
+            desfecho=(
+                strip_nul_bytes(str(raw["desfecho"])).strip()
+                if raw.get("desfecho") is not None and str(raw.get("desfecho")).strip()
+                else None
+            ),
+            historico=hist_list,
+            salario_do_processo=(
+                strip_nul_bytes(str(raw["salario_do_processo"])).strip()
+                if raw.get("salario_do_processo") is not None
+                and str(raw.get("salario_do_processo")).strip()
+                else None
+            ),
+            titulo_do_processo=(
+                strip_nul_bytes(str(raw["titulo_do_processo"])).strip()
+                if raw.get("titulo_do_processo") is not None
+                and str(raw.get("titulo_do_processo")).strip()
+                else None
+            ),
+            fixada=bool(raw.get("fixada", False)),
+            contatos=contatos_list,
+            url_da_ficha=str(raw.get("url_da_ficha") or "").strip(),
+            ultima_atividade_em=(
+                str(raw["ultima_atividade_em"]).strip()
+                if raw.get("ultima_atividade_em") is not None
+                and str(raw.get("ultima_atividade_em")).strip()
+                else None
+            ),
+            proximo_passo=(
+                strip_nul_bytes(str(raw["proximo_passo"])).strip()
+                if raw.get("proximo_passo") is not None
+                and str(raw.get("proximo_passo")).strip()
+                else None
+            ),
+            prazo=(
+                str(raw["prazo"]).strip()
+                if raw.get("prazo") is not None and str(raw.get("prazo")).strip()
+                else None
+            ),
+            vez=(
+                str(raw["vez"]).strip().lower()
+                if raw.get("vez") is not None and str(raw.get("vez")).strip()
+                else None
+            ),
+        )
+
+    @property
+    def local_slug(self) -> str:
+        """Retorna o slug canônico local `'ext-<uuid-lowercase>'`."""
+        return external_slug_from_id(self.id)
+
+    def has_applied_history(self) -> bool:
+        """Indica se a vaga já passou por `aplicada`, `processo` ou `oferta`."""
+        applied_stages = {"aplicada", "processo", "oferta"}
+        if self.etapa in applied_stages:
+            return True
+        for entry in self.historico:
+            for key in ("etapa", "para", "etapa_nova", "status", "de"):
+                val = entry.get(key)
+                if isinstance(val, str) and val.strip().lower() in applied_stages:
+                    return True
+        return False
+
+    def resolve_remote_stage(self) -> ApplicationStage | None:
+        """Mapeia `etapa`/`desfecho` remotos para `ApplicationStage` do schema local."""
+        if self.etapa == "aplicada":
+            return ApplicationStage.APPLIED_CONFIRMED
+        if self.etapa == "processo":
+            return ApplicationStage.INTERVIEW
+        if self.etapa == "oferta":
+            return ApplicationStage.OFFER
+        if self.etapa == "encerrada" and self.has_applied_history():
+            norm_desfecho = _normalize_desfecho_token(self.desfecho)
+            if norm_desfecho in WITHDRAWN_DESFECHOS:
+                return ApplicationStage.WITHDRAWN
+            if norm_desfecho in REJECTION_DESFECHOS:
+                return ApplicationStage.REJECTED
+        return None
+
+
+class CollectedExternalJob(StrictSchema):
+    """Saída normalizada do `ExternalJobCollector` antes da mesclagem com o Rebase."""
+
+    collection_method: CollectionMethod
+    title: str | None = None
+    company_name: str | None = None
+    location: str | None = None
+    work_mode: str | None = None
+    seniority: str | None = None
+    published_at: str | None = None
+    apply_url: str | None = None
+    description_md: str = ""
+    salary_raw: str | None = None
+    salary_min: float | None = None
+    salary_max: float | None = None
+    salary_currency: str | None = None
+    salary_interval: str | None = None
+    hiring_models: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class EnrichmentQueueItem(StrictSchema):
+    """Representação de leitura de uma linha da fila `external_enrichment_queue`."""
+
+    job_slug: NonBlankStr
+    url: str | None = None
+    state: EnrichmentState
+    attempts: int = Field(ge=0)
+    next_retry_at: str | None = None
+    collection_method: CollectionMethod | None = None
+    last_error: str | None = None
+    updated_at: NonBlankStr
+    completed_at: str | None = None
+    lease_owner: str | None = None
+    lease_expires_at: str | None = None
