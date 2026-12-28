@@ -4,7 +4,7 @@
 
 # FF-Jobs — Triagem Determinística e Currículos LaTeX/PDF Fail-Closed
 
-[![Versão](https://img.shields.io/badge/version-0.1.0-1E3A5F)](pyproject.toml)
+[![Versão](https://img.shields.io/badge/version-0.2.0-1E3A5F)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![LaTeX Engine](https://img.shields.io/badge/engine-LuaLaTeX-008080?logo=latex&logoColor=white)](templates/ats_optmized.tex)
 [![SQLite](https://img.shields.io/badge/state-SQLite%20WAL-003B57?logo=sqlite&logoColor=white)](src/ff_jobs/db.py)
