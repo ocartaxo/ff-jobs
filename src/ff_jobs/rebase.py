@@ -4,20 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import quote
 
 import httpx
 
-from ff_jobs.schemas import EmailCategory
+from ff_jobs.schemas import (
+    EmailCategory,
+    ExternalJobRemote,
+    ExternalJobUpsertPayload,
+    validate_uuid4,
+)
 
 DEFAULT_BASE_URL: Final[str] = "https://rebasedev.com.br"
 REBASE_TOKEN_ENV_VAR: Final[str] = "REBASE_API_TOKEN"
+DEFAULT_META_CACHE_PATH: Final[Path] = Path("data/meta_cache.json")
+DEFAULT_META_CACHE_TTL_SECONDS: Final[int] = 86400
+META_CACHE_PATH_ENV_VAR: Final[str] = "FF_JOBS_META_CACHE_PATH"
+META_CACHE_TTL_ENV_VAR: Final[str] = "FF_JOBS_META_CACHE_TTL_SECONDS"
 MAX_SKILLS_PER_QUERY: Final[int] = 10
 PROACTIVE_RATELIMIT_THRESHOLD: Final[int] = 2
 APPLIED_REMOTE_STAGES: Final[frozenset[str]] = frozenset({"aplicada", "processo", "oferta"})
@@ -95,6 +107,29 @@ class RebaseAPIError(RebaseError):
     """Outros erros HTTP retornados pela API do Rebase Jobs."""
 
 
+class RebaseInCatalogError(RebaseError):
+    """Erro 409 (`in_catalog`): link já existe no catálogo público do Rebase Jobs."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        catalog_slug: str | None = None,
+        status_code: int | None = 409,
+        error_code: str | None = "in_catalog",
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_code=error_code)
+        self.catalog_slug = catalog_slug
+
+
+class RebaseConflictError(RebaseError):
+    """Erro 409 (`conflict`): link externo duplicado ou teto de 500/200 vagas externas."""
+
+
+class RebaseMethodNotAllowedError(RebaseError):
+    """Erro 405 (`method_not_allowed`)."""
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogMeta:
     """Metadados oficiais do catálogo retornados por `GET /api/v1/meta`."""
@@ -105,6 +140,7 @@ class CatalogMeta:
     por_pagina_padrao: int
     por_pagina_max: int
     raw: dict[str, Any]
+    skill_synonyms: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +350,8 @@ class RebaseClient:
         self._max_backoff_seconds = max(0.1, max_backoff_seconds)
         self._min_proactive_delay = max(0.0, min_proactive_delay)
         self._cached_meta: CatalogMeta | None = None
+        self.last_response_status: int | None = None
+        self.last_ignored_params: tuple[Any, ...] = ()
 
         headers: dict[str, str] = {"Accept": "application/json"}
         if resolved_token:
@@ -400,6 +438,39 @@ class RebaseClient:
 
         return code, message, ignored_params
 
+    def _extract_in_catalog_slug(self, response: httpx.Response, message: str) -> str | None:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict):
+            error_obj = payload.get("error")
+            if isinstance(error_obj, dict):
+                if isinstance(error_obj.get("slug"), str) and error_obj["slug"].strip():
+                    return error_obj["slug"].strip()
+                err_meta = error_obj.get("meta")
+                if isinstance(err_meta, dict) and isinstance(err_meta.get("slug"), str):
+                    if err_meta["slug"].strip():
+                        return err_meta["slug"].strip()
+            meta_obj = payload.get("meta")
+            if isinstance(meta_obj, dict) and isinstance(meta_obj.get("slug"), str):
+                if meta_obj["slug"].strip():
+                    return meta_obj["slug"].strip()
+            data_obj = payload.get("data")
+            if isinstance(data_obj, dict) and isinstance(data_obj.get("slug"), str):
+                if data_obj["slug"].strip():
+                    return data_obj["slug"].strip()
+
+        for pattern in (
+            r"/jobs/(?:eu/vagas/)?([a-z0-9][a-z0-9-]{2,})",
+            r"slug\s*[:=]\s*['\"]?([a-z0-9][a-z0-9-]{2,})",
+        ):
+            m = re.search(pattern, message, re.IGNORECASE)
+            if m:
+                return m.group(1).strip(".,;:)'\"")
+        return None
+
     def _raise_for_error_response(self, response: httpx.Response) -> None:
         status = response.status_code
         code, message, ignored_params = self._extract_error_details(response)
@@ -425,6 +496,32 @@ class RebaseClient:
                 f"Recurso não encontrado no Rebase Jobs (404): {message}",
                 status_code=404,
                 error_code=code or "not_found",
+            )
+        if status == 405:
+            raise RebaseMethodNotAllowedError(
+                f"Método HTTP não permitido no Rebase Jobs (405): {message}",
+                status_code=405,
+                error_code=code or "method_not_allowed",
+            )
+        if status == 409:
+            if (code or "").strip().lower() == "in_catalog":
+                catalog_slug = self._extract_in_catalog_slug(response, message)
+                slug_hint = (
+                    f" (slug no catálogo: {catalog_slug!r}; use PUT /api/v1/eu/vagas/"
+                    f"{catalog_slug} ou 'ff-jobs fetch')"
+                    if catalog_slug
+                    else ""
+                )
+                raise RebaseInCatalogError(
+                    f"Vaga já existe no catálogo público (409 in_catalog): {message}{slug_hint}",
+                    catalog_slug=catalog_slug,
+                    status_code=409,
+                    error_code="in_catalog",
+                )
+            raise RebaseConflictError(
+                f"Conflito no Rebase Jobs (409): {message}",
+                status_code=409,
+                error_code=code or "conflict",
             )
         if status == 422:
             ignored_suffix = f" | ignored_params={list(ignored_params)!r}" if ignored_params else ""
@@ -485,6 +582,7 @@ class RebaseClient:
                 self._sleep_fn(wait_seconds)
                 continue
 
+            self.last_response_status = response.status_code
             self._apply_proactive_ratelimit(response.headers)
 
             if response.status_code >= 400:
@@ -496,6 +594,11 @@ class RebaseClient:
                     f"Resposta inesperada (não-objeto JSON) em {method} {path}.",
                     status_code=response.status_code,
                 )
+            meta_obj = payload.get("meta")
+            if isinstance(meta_obj, dict) and isinstance(meta_obj.get("ignored_params"), list):
+                self.last_ignored_params = tuple(meta_obj["ignored_params"])
+            else:
+                self.last_ignored_params = ()
             return payload
 
     def get_meta(self, *, force_refresh: bool = False) -> CatalogMeta:
@@ -508,43 +611,7 @@ class RebaseClient:
         if not isinstance(data, dict):
             raise RebaseAPIError("Campo 'data' ausente ou inválido em GET /api/v1/meta.")
 
-        skills_raw = data.get("skills", [])
-        niveis_raw = data.get("niveis", [])
-        modelos_raw = data.get("modelos", [])
-        limites_raw = data.get("limites", {})
-
-        skill_slugs = frozenset(
-            str(item["slug"])
-            for item in skills_raw
-            if isinstance(item, dict) and item.get("slug")
-        )
-        nivel_slugs = frozenset(
-            str(item["slug"])
-            for item in niveis_raw
-            if isinstance(item, dict) and item.get("slug")
-        )
-        modelo_slugs = frozenset(
-            str(item["slug"])
-            for item in modelos_raw
-            if isinstance(item, dict) and item.get("slug")
-        )
-        por_pagina_padrao = (
-            int(limites_raw.get("por_pagina_padrao", 20))
-            if isinstance(limites_raw, dict)
-            else 20
-        )
-        por_pagina_max = (
-            int(limites_raw.get("por_pagina_max", 50)) if isinstance(limites_raw, dict) else 50
-        )
-
-        meta = CatalogMeta(
-            skill_slugs=skill_slugs,
-            nivel_slugs=nivel_slugs,
-            modelo_slugs=modelo_slugs,
-            por_pagina_padrao=por_pagina_padrao,
-            por_pagina_max=por_pagina_max,
-            raw=data,
-        )
+        meta = _parse_catalog_meta(data)
         self._cached_meta = meta
         return meta
 
@@ -673,13 +740,103 @@ class RebaseClient:
             )
         return tracked
 
-    def get_external_jobs(self) -> list[dict[str, Any]]:
+    def get_external_jobs(
+        self,
+        *,
+        etapa: str | None = None,
+        max_pages: int = 25,
+    ) -> list[dict[str, Any]]:
         """Lista as vagas externas registradas na conta (`GET /api/v1/eu/externas`)."""
-        payload = self._request_json("GET", "/api/v1/eu/externas")
+        if etapa is not None:
+            clean_etapa = etapa.strip().lower()
+            if clean_etapa not in ALLOWED_REMOTE_STAGES:
+                raise RebaseInvalidParamsError(
+                    f"Etapa remota inválida: {etapa!r} "
+                    f"(permitidas: {sorted(ALLOWED_REMOTE_STAGES)!r})."
+                )
+        else:
+            clean_etapa = None
+
+        base_params = _build_clean_query_params({"etapa": clean_etapa})
+        payload = self._request_json("GET", "/api/v1/eu/externas", params=base_params)
         raw_items = payload.get("data", [])
         if not isinstance(raw_items, list):
             raise RebaseAPIError("Formato inválido na resposta de GET /api/v1/eu/externas.")
-        return [dict(item) for item in raw_items if isinstance(item, dict)]
+        collected = [dict(item) for item in raw_items if isinstance(item, dict)]
+
+        meta_obj = payload.get("meta")
+        if isinstance(meta_obj, dict):
+            current_page = int(meta_obj.get("pagina") or 1)
+            total_pages = min(int(meta_obj.get("paginas") or 1), max_pages)
+            while current_page < total_pages:
+                current_page += 1
+                page_params = _build_clean_query_params(
+                    {"etapa": clean_etapa, "pagina": current_page}
+                )
+                page_payload = self._request_json(
+                    "GET", "/api/v1/eu/externas", params=page_params
+                )
+                page_items = page_payload.get("data", [])
+                if not isinstance(page_items, list):
+                    break
+                collected.extend(dict(item) for item in page_items if isinstance(item, dict))
+        return collected
+
+    def get_external_job(self, external_id: str) -> ExternalJobRemote:
+        """Consulta uma vaga externa específica (`GET /api/v1/eu/externas/{id}`)."""
+        try:
+            clean_id = validate_uuid4(external_id)
+        except ValueError as exc:
+            raise RebaseInvalidParamsError(str(exc), status_code=422) from exc
+
+        encoded_id = quote(clean_id, safe="")
+        payload = self._request_json("GET", f"/api/v1/eu/externas/{encoded_id}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RebaseAPIError(
+                f"Campo 'data' ausente ou inválido em GET /api/v1/eu/externas/{clean_id}."
+            )
+        if not data.get("id"):
+            data = {**data, "id": clean_id}
+        return ExternalJobRemote.from_api_dict(data)
+
+    def upsert_external_job(
+        self,
+        external_id: str,
+        payload: ExternalJobUpsertPayload | Mapping[str, Any],
+    ) -> ExternalJobRemote:
+        """Cria ou edita vaga externa (`PUT /api/v1/eu/externas/{id}`) sem `versao_do_cv`."""
+        try:
+            clean_id = validate_uuid4(external_id)
+        except ValueError as exc:
+            raise RebaseInvalidParamsError(str(exc), status_code=422) from exc
+
+        if isinstance(payload, ExternalJobUpsertPayload):
+            validated = payload
+        elif isinstance(payload, Mapping):
+            try:
+                validated = ExternalJobUpsertPayload.model_validate(payload)
+            except Exception as exc:
+                raise RebaseInvalidParamsError(str(exc), status_code=422) from exc
+        else:
+            raise TypeError(f"Tipo de payload não suportado: {type(payload)!r}")
+
+        body = validated.model_dump(exclude_unset=True)
+        body.pop("versao_do_cv", None)
+
+        encoded_id = quote(clean_id, safe="")
+        resp_payload = self._request_json(
+            "PUT",
+            f"/api/v1/eu/externas/{encoded_id}",
+            json_body=body,
+        )
+        data = resp_payload.get("data")
+        if isinstance(data, dict):
+            merged = {**body, **data}
+            if not merged.get("id"):
+                merged["id"] = clean_id
+            return ExternalJobRemote.from_api_dict(merged)
+        return ExternalJobRemote.from_api_dict({"id": clean_id, **body})
 
     def update_job_stage(
         self,
@@ -757,3 +914,190 @@ class RebaseClient:
         payload = self._request_json("PUT", f"/api/v1/eu/ocultas/{encoded_slug}")
         data = payload.get("data")
         return dict(data) if isinstance(data, dict) else payload
+
+
+def _parse_catalog_meta(data: Mapping[str, Any]) -> CatalogMeta:
+    skills_raw = data.get("skills", [])
+    niveis_raw = data.get("niveis", [])
+    modelos_raw = data.get("modelos", [])
+    limites_raw = data.get("limites", {})
+
+    skill_slugs_set: set[str] = set()
+    skill_synonyms: dict[str, tuple[str, ...]] = {}
+    if isinstance(skills_raw, Sequence):
+        for item in skills_raw:
+            if not isinstance(item, Mapping):
+                continue
+            raw_slug = item.get("slug")
+            if not raw_slug:
+                continue
+            slug = str(raw_slug).strip()
+            if not slug:
+                continue
+            skill_slugs_set.add(slug)
+            syns: list[str] = []
+            label = item.get("label")
+            if isinstance(label, str) and label.strip():
+                syns.append(label.strip())
+            for syn_key in ("synonyms", "aliases"):
+                extra_vals = item.get(syn_key)
+                if isinstance(extra_vals, Sequence) and not isinstance(extra_vals, str):
+                    for syn in extra_vals:
+                        if isinstance(syn, str) and syn.strip():
+                            syns.append(syn.strip())
+            if syns:
+                skill_synonyms[slug] = tuple(dict.fromkeys(syns))
+
+    nivel_slugs = frozenset(
+        str(item["slug"])
+        for item in niveis_raw
+        if isinstance(item, Mapping) and item.get("slug")
+    )
+    modelo_slugs = frozenset(
+        str(item["slug"])
+        for item in modelos_raw
+        if isinstance(item, Mapping) and item.get("slug")
+    )
+    por_pagina_padrao = (
+        int(limites_raw.get("por_pagina_padrao", 20))
+        if isinstance(limites_raw, Mapping)
+        else 20
+    )
+    por_pagina_max = (
+        int(limites_raw.get("por_pagina_max", 50))
+        if isinstance(limites_raw, Mapping)
+        else 50
+    )
+
+    return CatalogMeta(
+        skill_slugs=frozenset(skill_slugs_set),
+        nivel_slugs=nivel_slugs,
+        modelo_slugs=modelo_slugs,
+        por_pagina_padrao=por_pagina_padrao,
+        por_pagina_max=por_pagina_max,
+        raw=dict(data),
+        skill_synonyms=skill_synonyms,
+    )
+
+
+def resolve_meta_cache_path(
+    cli_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve caminho do cache TTL de `/api/v1/meta` (`default < env < CLI`)."""
+    if cli_path is not None:
+        return cli_path
+    source_env = os.environ if env is None else env
+    raw_env = source_env.get(META_CACHE_PATH_ENV_VAR, "").strip()
+    if raw_env:
+        return Path(raw_env)
+    return DEFAULT_META_CACHE_PATH
+
+
+def resolve_meta_cache_ttl(env: Mapping[str, str] | None = None) -> int:
+    """Resolve TTL em segundos do cache de `/api/v1/meta`."""
+    source_env = os.environ if env is None else env
+    raw_ttl = source_env.get(META_CACHE_TTL_ENV_VAR, "").strip()
+    if not raw_ttl:
+        return DEFAULT_META_CACHE_TTL_SECONDS
+    try:
+        parsed = int(raw_ttl)
+    except ValueError:
+        return DEFAULT_META_CACHE_TTL_SECONDS
+    return max(1, parsed)
+
+
+def _write_json_atomic(target: Path, payload: Mapping[str, Any]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n"
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def load_or_refresh_meta_cache(
+    *,
+    cache_path: Path | None = None,
+    ttl_seconds: int | None = None,
+    force_refresh: bool = False,
+    rebase_factory: Callable[[], RebaseClient] | None = None,
+    clock: Callable[[], datetime] = _utc_now,
+    env: Mapping[str, str] | None = None,
+) -> tuple[CatalogMeta, list[str]]:
+    """Carrega `/api/v1/meta` do cache TTL ou atualiza via API com fallback gracioso."""
+    resolved_path = resolve_meta_cache_path(cache_path, env=env)
+    effective_ttl = ttl_seconds if ttl_seconds is not None else resolve_meta_cache_ttl(env=env)
+    now = clock().astimezone(UTC)
+
+    cached_meta: CatalogMeta | None = None
+    cache_is_fresh = False
+    warnings: list[str] = []
+
+    if resolved_path.is_file():
+        try:
+            raw_cache = json.loads(resolved_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cache, Mapping) and isinstance(raw_cache.get("meta"), Mapping):
+                cached_meta = _parse_catalog_meta(raw_cache["meta"])
+                raw_fetched = str(raw_cache.get("fetched_at") or "").strip()
+                if raw_fetched:
+                    iso_norm = (
+                        f"{raw_fetched[:-1]}+00:00"
+                        if raw_fetched.endswith("Z")
+                        else raw_fetched
+                    )
+                    fetched_dt = datetime.fromisoformat(iso_norm)
+                    if fetched_dt.tzinfo is None:
+                        fetched_dt = fetched_dt.replace(tzinfo=UTC)
+                    age_seconds = (now - fetched_dt.astimezone(UTC)).total_seconds()
+                    if 0.0 <= age_seconds <= effective_ttl:
+                        cache_is_fresh = True
+        except (OSError, ValueError, KeyError, TypeError):
+            cached_meta = None
+            cache_is_fresh = False
+
+    if cached_meta is not None and cache_is_fresh and not force_refresh:
+        return cached_meta, warnings
+
+    client_factory = rebase_factory or (lambda: RebaseClient(require_token=False))
+    try:
+        client = client_factory()
+        if hasattr(client, "__enter__") and hasattr(client, "__exit__"):
+            with client as active:
+                fresh_meta = active.get_meta(force_refresh=True)
+        else:
+            fresh_meta = client.get_meta(force_refresh=True)
+    except (RebaseError, httpx.HTTPError, OSError, ValueError) as exc:
+        if cached_meta is not None:
+            warnings.append(
+                f"Falha ao atualizar /api/v1/meta ({exc}); "
+                f"usando cache expirado em {resolved_path}."
+            )
+            return cached_meta, warnings
+        raise
+
+    cache_doc = {
+        "fetched_at": now.isoformat(),
+        "ttl_seconds": effective_ttl,
+        "meta": fresh_meta.raw,
+    }
+    _write_json_atomic(resolved_path, cache_doc)
+    return fresh_meta, warnings
