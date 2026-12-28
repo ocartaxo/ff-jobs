@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "name": "01_go_vs_go_to_ambiguity",
+      "text": "Senior Backend Engineer\nWe want engineers ready to go to the next level and go beyond limits. You will build microservices in Go (Golang) with PostgreSQL, Docker and Kubernetes on the go.",
+      "expected_present": ["go", "postgres", "docker", "kubernetes", "microservices"],
+      "expected_absent": ["c", "rust", "java"]
+    },
+    {
+      "name": "02_english_go_to_false_positive_guard",
+      "text": "Frontend Engineer\nCandidates should go to our career page and go through the interview guide. Built with TypeScript, React and Node.js.",
+      "expected_present": ["typescript", "react", "nodejs"],
+      "expected_absent": ["go", "c", "python"]
+    },
+    {
+      "name": "03_c_and_cpp_explicit_vs_prose",
+      "text": "Embedded & Systems Engineer\nSection C: Responsibilities include writing low-latency engines in C/C++, Rust, and Python with SQL analytics.",
+      "expected_present": ["c", "cpp", "rust", "python", "sql"],
+      "expected_absent": ["go", "ios"]
+    },
+    {
+      "name": "04_ios_sre_llm_case_sensitivity",
+      "text": "Mobile & AI Platform\nLooking for iOS engineers and SRE specialists building LLM orchestration pipelines with AWS and Terraform.",
+      "expected_present": ["ios", "sre", "llm", "aws", "terraform"],
+      "expected_absent": ["go", "c"]
+    },
+    {
+      "name": "05_java_spring_boot_synonyms",
+      "text": "Engenheiro Backend Java 21\nDesenvolvimento com Spring Boot, Spring Security, JPA, Kafka e testes com JUnit 5 em microsserviços.",
+      "expected_present": ["java", "spring-boot", "kafka", "microservices"],
+      "expected_absent": ["python", "go"]
+    },
+    {
+      "name": "06_r_statistical_and_false_c_guard",
+      "text": "Data Scientist\nOption A, B, or C may apply when we go through metrics. Must know Python, R, SQL and scikit-learn.",
+      "expected_present": ["python", "r", "sql", "scikit-learn"],
+      "expected_absent": ["c", "go"]
+    }
+  ]
+}

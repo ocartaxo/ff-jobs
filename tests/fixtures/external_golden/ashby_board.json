@@ -1,0 +1,26 @@
+{
+  "jobs": [
+    {
+      "id": "ashby-9988",
+      "title": "AI Infrastructure Engineer",
+      "location": "Remote",
+      "isRemote": true,
+      "employmentType": "FullTime",
+      "publishedAt": "2026-12-22T09:00:00Z",
+      "jobUrl": "https://jobs.ashbyhq.com/gammacorp/ashby-9988",
+      "descriptionHtml": "<p>We build high-throughput inference platforms for large language models.</p><ul><li>Python, Rust, Kubernetes and AWS experience required.</li><li>Experience with LLM serving and observability.</li></ul>",
+      "compensation": {
+        "compensationTierSummary": "$140K – $170K/year",
+        "summaryComponents": [
+          {
+            "compensationType": "Salary",
+            "minValue": 140000,
+            "maxValue": 170000,
+            "currencyCode": "USD",
+            "interval": "YEAR"
+          }
+        ]
+      }
+    }
+  ]
+}

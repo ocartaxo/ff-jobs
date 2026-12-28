@@ -1,0 +1,24 @@
+{
+  "id": "b7c8d9e0-1111-4222-8333-444455556666",
+  "text": "Staff Platform Engineer",
+  "hostedUrl": "https://jobs.lever.co/betacorp/b7c8d9e0-1111-4222-8333-444455556666",
+  "createdAt": 1766232000000,
+  "workplaceType": "remote",
+  "categories": {
+    "location": "Remote - Brazil",
+    "commitment": "PJ / Contractor"
+  },
+  "salaryRange": {
+    "min": 18000,
+    "max": 24000,
+    "currency": "BRL",
+    "interval": "per-month"
+  },
+  "description": "<p>Join BetaCorp to scale our cloud platform and internal developer tooling.</p>",
+  "lists": [
+    {
+      "text": "Requirements",
+      "content": "<li>Strong knowledge of AWS, Docker, Terraform and Python.</li><li>Experience with SQL databases and CI/CD pipelines.</li>"
+    }
+  ]
+}
