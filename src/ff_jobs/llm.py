@@ -45,9 +45,9 @@ DEFAULT_OLLAMA_BASE_URL: Final[str] = "http://localhost:11434"
 DEFAULT_ANTHROPIC_VERSION: Final[str] = "2023-06-01"
 DEFAULT_CLAUDE_MAX_TOKENS: Final[int] = 8192
 
-DEFAULT_OPENAI_MODEL: Final[str] = "gpt-6.3-astra"
-DEFAULT_GEMINI_MODEL: Final[str] = "gemini-4-neon"
-DEFAULT_CLAUDE_MODEL: Final[str] = "claude-opus-5-6"
+DEFAULT_OPENAI_MODEL: Final[str] = "gpt-6.2-sol"
+DEFAULT_GEMINI_MODEL: Final[str] = "gemini-helium"
+DEFAULT_CLAUDE_MODEL: Final[str] = "claude-sonnet-5-6"
 DEFAULT_LLM_READ_TIMEOUT: Final[float] = 180.0
 DEFAULT_LLM_CONNECT_TIMEOUT: Final[float] = 15.0
 DEFAULT_OLLAMA_TIMEOUT: Final[float] = 180.0
@@ -142,8 +142,7 @@ def resolve_llm_call_metadata(
 
 
 DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
-    "gemini-4-neon",
-    "gemini-4-carbon",
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
@@ -152,34 +151,25 @@ DEFAULT_GEMINI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
 )
 
 DEFAULT_CLAUDE_FALLBACK_MODELS: Final[tuple[str, ...]] = (
-    "claude-opus-5-6",
     "claude-sonnet-5-6",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
     "claude-haiku-5-5",
 )
 
 DEFAULT_OPENAI_FALLBACK_MODELS: Final[tuple[str, ...]] = (
-    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.1-terra",
     "gpt-6-luna",
-    "gpt-5.4",
-    "gpt-5",
-    "gpt-4.1",
-    "gpt-4.1-mini",
-    "gpt-4o-mini",
 )
 
 _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
-    "neon": "gemini-4-neon",
-    "gemini-neon": "gemini-4-neon",
-    "carbon": "gemini-4-carbon",
-    "gemini-carbon": "gemini-4-carbon",
-    "hydrogen": "gemini-4-hydrogen",
-    "gemini-hydrogen": "gemini-4-hydrogen",
     "helium": "gemini-helium",
     "gemini-helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
+    "hydrogen": "gemini-4-hydrogen",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "3.8": "gemini-3.8-flash",
+    "3.8-flash": "gemini-3.8-flash",
+    "gemini-3.8": "gemini-3.8-flash",
     "flash-lite": "gemini-3.5-flash-lite",
     "3.5-flash-lite": "gemini-3.5-flash-lite",
     "gemma": "gemma-4-31b-it",
@@ -187,31 +177,42 @@ _GEMINI_MODEL_ALIASES: Final[dict[str, str]] = {
     "gemma-4-31b": "gemma-4-31b-it",
     "gemma-4-26b": "gemma-4-26b-a4b-it",
     "gemini-gemma-4": "gemma-4-31b-it",
+    # Aliases opt-in para uso explícito via --model / FF_JOBS_LLM_MODEL
+    "neon": "gemini-4-neon",
+    "gemini-neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+    "gemini-carbon": "gemini-4-carbon",
 }
 
 _CLAUDE_MODEL_ALIASES: Final[dict[str, str]] = {
+    "sonnet": "claude-sonnet-5-6",
+    "claude-sonnet": "claude-sonnet-5-6",
+    "sonnet-5.6": "claude-sonnet-5-6",
+    "sonnet-5-6": "claude-sonnet-5-6",
+    "haiku": "claude-haiku-5-5",
+    "claude-haiku": "claude-haiku-5-5",
+    "haiku-5.5": "claude-haiku-5-5",
+    "haiku-5-5": "claude-haiku-5-5",
+    # Aliases opt-in para uso explícito via --model / FF_JOBS_LLM_MODEL
+    "sonnet-5.5": "claude-sonnet-5-5",
+    "sonnet-5-5": "claude-sonnet-5-5",
     "opus": "claude-opus-5-6",
     "claude-opus": "claude-opus-5-6",
     "opus-5.6": "claude-opus-5-6",
     "opus-5-6": "claude-opus-5-6",
     "opus-5.5": "claude-opus-5-5",
     "opus-5-5": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-6",
-    "claude-sonnet": "claude-sonnet-5-6",
-    "sonnet-5.6": "claude-sonnet-5-6",
-    "sonnet-5-6": "claude-sonnet-5-6",
-    "sonnet-5.5": "claude-sonnet-5-5",
-    "sonnet-5-5": "claude-sonnet-5-5",
-    "haiku": "claude-haiku-5-5",
-    "claude-haiku": "claude-haiku-5-5",
 }
 
 _OPENAI_MODEL_ALIASES: Final[dict[str, str]] = {
-    "astra": "gpt-6.3-astra",
-    "gpt-6": "gpt-6.3-astra",
+    "gpt-6": "gpt-6.2-sol",
+    "gpt-6.2": "gpt-6.2-sol",
     "sol": "gpt-6.2-sol",
+    "gpt-6.1": "gpt-6.1-terra",
     "terra": "gpt-6.1-terra",
     "luna": "gpt-6-luna",
+    # Aliases opt-in para uso explícito via --model / FF_JOBS_LLM_MODEL
+    "astra": "gpt-6.3-astra",
     "gpt-5": "gpt-5",
     "gpt-4.1": "gpt-4.1",
     "gpt-4o-mini": "gpt-4o-mini",
@@ -221,14 +222,18 @@ SUPPORTED_MODELS: Final[
     dict[Literal["gemini", "claude", "openai"], tuple[SupportedModelInfo, ...]]
 ] = {
     "gemini": (
-        SupportedModelInfo("gemini", "gemini-4-neon", ("neon",), "Frontier reasoning Gemini 4"),
         SupportedModelInfo(
-            "gemini", "gemini-4-carbon", ("carbon",), "Frontier multimodal Gemini 4"
+            "gemini", "gemini-helium", ("helium",), "Padrão ágil e eficiente Gemini Helium"
         ),
         SupportedModelInfo(
             "gemini", "gemini-4-hydrogen", ("hydrogen",), "Rápido e eficiente (Free/Paid)"
         ),
-        SupportedModelInfo("gemini", "gemini-3.8-flash", (), "Workhorse rápido Gemini 3.8"),
+        SupportedModelInfo(
+            "gemini",
+            "gemini-3.8-flash",
+            ("3.8-flash", "gemini-3.8"),
+            "Workhorse rápido Gemini 3.8",
+        ),
         SupportedModelInfo(
             "gemini",
             "gemini-3.5-flash-lite",
@@ -250,29 +255,20 @@ SUPPORTED_MODELS: Final[
     ),
     "claude": (
         SupportedModelInfo(
-            "claude", "claude-opus-5-6", ("opus", "opus-5.6"), "Frontier Claude Opus"
-        ),
-        SupportedModelInfo(
             "claude", "claude-sonnet-5-6", ("sonnet", "sonnet-5.6"), "Equilibrado Claude Sonnet"
         ),
-        SupportedModelInfo("claude", "claude-opus-5-5", ("opus-5.5",), "Claude Opus 5.5"),
-        SupportedModelInfo("claude", "claude-sonnet-5-5", ("sonnet-5.5",), "Claude Sonnet 5.5"),
-        SupportedModelInfo("claude", "claude-haiku-5-5", ("haiku",), "Claude Haiku rápido"),
+        SupportedModelInfo(
+            "claude", "claude-haiku-5-5", ("haiku", "haiku-5.5"), "Claude Haiku rápido"
+        ),
     ),
     "openai": (
         SupportedModelInfo(
-            "openai", "gpt-6.3-astra", ("astra", "gpt-6"), "Frontier OpenAI GPT-6.3 Astra"
+            "openai", "gpt-6.2-sol", ("sol", "gpt-6"), "Equilibrado OpenAI GPT-6.2 Sol"
         ),
-        SupportedModelInfo("openai", "gpt-6.2-sol", ("sol",), "Equilibrado OpenAI GPT-6.2 Sol"),
         SupportedModelInfo("openai", "gpt-6.1-terra", ("terra",), "Rápido OpenAI GPT-6.1 Terra"),
         SupportedModelInfo(
             "openai", "gpt-6-luna", ("luna",), "Econômico para extração estruturada"
         ),
-        SupportedModelInfo("openai", "gpt-5.4", (), "OpenAI GPT-5.4"),
-        SupportedModelInfo("openai", "gpt-5", (), "OpenAI GPT-5"),
-        SupportedModelInfo("openai", "gpt-4.1", (), "OpenAI GPT-4.1 (contexto 1M)"),
-        SupportedModelInfo("openai", "gpt-4.1-mini", (), "OpenAI GPT-4.1 Mini"),
-        SupportedModelInfo("openai", "gpt-4o-mini", (), "OpenAI GPT-4o Mini (econômico)"),
     ),
 }
 
@@ -318,19 +314,19 @@ def normalize_provider_name(raw_provider: str) -> ProviderName:
 
 
 def resolve_gemini_model_name(raw_model: str) -> str:
-    """Normaliza prefixo `models/` e apelidos curtos (`neon`, `carbon`, `hydrogen`, `gemma-4`)."""
+    """Normaliza prefixo `models/` e apelidos curtos (`helium`, `hydrogen`, `3.8-flash`)."""
     stripped = raw_model.strip().removeprefix("models/")
     return _GEMINI_MODEL_ALIASES.get(stripped.lower(), stripped)
 
 
 def resolve_claude_model_name(raw_model: str) -> str:
-    """Normaliza apelidos curtos do Claude (`opus`, `sonnet`, `haiku`) para IDs da API."""
+    """Normaliza apelidos curtos do Claude (`sonnet`, `haiku`) para IDs da API."""
     stripped = raw_model.strip().removeprefix("anthropic.")
     return _CLAUDE_MODEL_ALIASES.get(stripped.lower(), stripped)
 
 
 def resolve_openai_model_name(raw_model: str) -> str:
-    """Normaliza apelidos curtos da OpenAI (`astra`, `sol`, `terra`, `luna`) para IDs da API."""
+    """Normaliza apelidos curtos da OpenAI (`gpt-6`, `sol`, `terra`, `luna`) para IDs da API."""
     stripped = raw_model.strip().removeprefix("openai/")
     return _OPENAI_MODEL_ALIASES.get(stripped.lower(), stripped)
 

@@ -755,8 +755,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         assert spec.detected_language == "en"
 
     assert DEFAULT_GEMINI_FALLBACK_MODELS == (
-        "gemini-4-neon",
-        "gemini-4-carbon",
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
@@ -766,10 +765,10 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
 
     seen_gemini_paths: list[str] = []
     recorded_sleeps: list[float] = []
-    hydrogen_calls = 0
+    flash_38_calls = 0
 
     def gemini_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal hydrogen_calls
+        nonlocal flash_38_calls
         seen_gemini_paths.append(request.url.path)
         assert request.headers["x-goog-api-key"] == "gem-test"
         body = json.loads(request.content.decode("utf-8"))
@@ -784,8 +783,8 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
             assert "thinkingConfig" not in body["generationConfig"]
 
         if request.url.path in (
-            "/v1beta/models/gemini-4-neon:generateContent",
-            "/v1beta/models/gemini-4-carbon:generateContent",
+            "/v1beta/models/gemini-helium:generateContent",
+            "/v1beta/models/gemini-4-hydrogen:generateContent",
         ):
             # Simula 429 Free Tier com limit: 0 (avança sem sleep para o próximo da cadeia)
             return httpx.Response(
@@ -797,9 +796,9 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
                     }
                 },
             )
-        if request.url.path == "/v1beta/models/gemini-4-hydrogen:generateContent":
-            hydrogen_calls += 1
-            if hydrogen_calls == 1:
+        if request.url.path == "/v1beta/models/gemini-3.8-flash:generateContent":
+            flash_38_calls += 1
+            if flash_38_calls == 1:
                 # Simula 429 transitório com retryDelay explícito de 3.5s
                 return httpx.Response(
                     429,
@@ -857,8 +856,8 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         assert legacy_gemma_client.model == "gemma-4-31b-it"
 
     # Sem FF_JOBS_LLM_MODEL:
-    # neon (429 limit:0 -> 0 sleep) -> carbon (429 limit:0 -> 0 sleep)
-    # -> hydrogen (429 transitório -> sleep 3.5s -> 200 OK e fixa modelo em hydrogen)
+    # helium (429 limit:0 -> 0 sleep) -> hydrogen (429 limit:0 -> 0 sleep)
+    # -> 3.8-flash (429 transitório -> sleep 3.5s -> 200 OK e fixa modelo em gemini-3.8-flash)
     seen_gemini_paths.clear()
     recorded_sleeps.clear()
     with create_llm_client_from_env(
@@ -866,19 +865,19 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
         transport=httpx.MockTransport(gemini_handler),
         sleep_fn=recorded_sleeps.append,
     ) as default_gemini:
-        assert default_gemini.model == "gemini-4-neon"
+        assert default_gemini.model == "gemini-helium"
         spec3 = default_gemini.extract_job_spec(
             job_payload={"title": "Python Eng", "campo_inutil_do_catalogo": "lixo"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec3.must_haves == ["Python"]
-        assert default_gemini.model == "gemini-4-hydrogen"
+        assert default_gemini.model == "gemini-3.8-flash"
         assert recorded_sleeps == [pytest.approx(3.5)]
         assert seen_gemini_paths == [
-            "/v1beta/models/gemini-4-neon:generateContent",
-            "/v1beta/models/gemini-4-carbon:generateContent",
+            "/v1beta/models/gemini-helium:generateContent",
             "/v1beta/models/gemini-4-hydrogen:generateContent",
-            "/v1beta/models/gemini-4-hydrogen:generateContent",
+            "/v1beta/models/gemini-3.8-flash:generateContent",
+            "/v1beta/models/gemini-3.8-flash:generateContent",
         ]
 
     # Quando todos os modelos da cadeia estão com cota esgotada -> LLMQuotaExceededError
@@ -905,8 +904,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
                 evidence_graph=EvidenceGraph(),
             )
     assert exhausted_paths == [
-        "/v1beta/models/gemini-4-neon:generateContent",
-        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-helium:generateContent",
         "/v1beta/models/gemini-4-hydrogen:generateContent",
         "/v1beta/models/gemini-3.8-flash:generateContent",
         "/v1beta/models/gemini-3.5-flash-lite:generateContent",
@@ -933,7 +931,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
                 evidence_graph=EvidenceGraph(),
             )
         err_text = str(exc_info.value)
-        assert "gemini-4-neon (HTTP 429)" in err_text
+        assert "gemini-helium (HTTP 429)" in err_text
         assert "gemini-3.8-flash (HTTP 503)" in err_text
         assert "gemma-4-26b-a4b-it (HTTP 404)" in err_text
 
@@ -944,7 +942,7 @@ def test_structured_http_llm_client_openai_and_gemini_transports() -> None:
     def multi_call_session_handler(request: httpx.Request) -> httpx.Response:
         nonlocal hydrogen_ok_once
         session_paths.append(request.url.path)
-        if "gemini-4-neon" in request.url.path or "gemini-4-carbon" in request.url.path:
+        if "gemini-helium" in request.url.path:
             return httpx.Response(429, json={"error": {"code": 429, "message": "limit: 0"}})
         if "gemini-4-hydrogen" in request.url.path:
             if not hydrogen_ok_once:
@@ -1010,7 +1008,7 @@ def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
             evidence_graph: EvidenceGraph,
         ) -> JobSpec:
             raise LLMQuotaExceededError(
-                "Cota 429 esgotada (modelos tentados: [gemini-4-neon (HTTP 429), "
+                "Cota 429 esgotada (modelos tentados: [gemini-helium (HTTP 429), "
                 "gemma-4-31b-it (HTTP 429)])"
             )
 
@@ -1033,7 +1031,7 @@ def test_quota_exceeded_429_aborts_build_without_incrementing_sqlite_attempts(
     assert "429" in res.output
     # Garante que Rich não engole `[...]` como tag de markup na saída de erro da CLI
     normalized_output = " ".join(res.output.split())
-    assert "[gemini-4-neon (HTTP 429), gemma-4-31b-it (HTTP 429)]" in normalized_output
+    assert "[gemini-helium (HTTP 429), gemma-4-31b-it (HTTP 429)]" in normalized_output
 
     # Nenhuma vaga teve attempts incrementado por erro global de cota
     for slug in ("job-a", "job-b"):
@@ -1168,7 +1166,7 @@ def test_gemini_read_timeout_retries_and_falls_back_to_next_model_in_chain() -> 
 
     def timeout_on_hydrogen_handler(request: httpx.Request) -> httpx.Response:
         called_paths.append(request.url.path)
-        if "gemini-4-neon" in request.url.path or "gemini-4-carbon" in request.url.path:
+        if "gemini-helium" in request.url.path:
             return httpx.Response(429, json={"error": {"message": "limit: 0"}})
         if "gemini-4-hydrogen" in request.url.path:
             raise httpx.ReadTimeout("The read operation timed out")
@@ -1192,15 +1190,14 @@ def test_gemini_read_timeout_retries_and_falls_back_to_next_model_in_chain() -> 
     assert client.model == "gemini-3.8-flash"
     assert sleeps == [pytest.approx(2.0)]
     assert called_paths == [
-        "/v1beta/models/gemini-4-neon:generateContent",
-        "/v1beta/models/gemini-4-carbon:generateContent",
+        "/v1beta/models/gemini-helium:generateContent",
         "/v1beta/models/gemini-4-hydrogen:generateContent",
         "/v1beta/models/gemini-4-hydrogen:generateContent",
         "/v1beta/models/gemini-3.8-flash:generateContent",
     ]
 
 
-def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> None:
+def test_claude_provider_sonnet_haiku_fallback_and_openai_supported_models() -> None:
     sample_spec_json = json.dumps(
         {
             "hard_blockers": [],
@@ -1210,11 +1207,15 @@ def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> N
         }
     )
 
-    assert "claude-opus-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
-    assert "claude-sonnet-5-6" in DEFAULT_CLAUDE_FALLBACK_MODELS
-    assert "gpt-6.3-astra" in DEFAULT_OPENAI_FALLBACK_MODELS
-    assert "gpt-6.2-sol" in DEFAULT_OPENAI_FALLBACK_MODELS
-    assert "gpt-4.1" in DEFAULT_OPENAI_FALLBACK_MODELS
+    assert DEFAULT_CLAUDE_FALLBACK_MODELS == (
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+    )
+    assert DEFAULT_OPENAI_FALLBACK_MODELS == (
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    )
 
     claude_models_called: list[str] = []
 
@@ -1226,7 +1227,7 @@ def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> N
         assert body["output_config"]["format"]["type"] == "json_schema"
         assert body["output_config"]["format"]["schema"]["additionalProperties"] is False
         claude_models_called.append(body["model"])
-        if body["model"] == "claude-opus-5-6":
+        if body["model"] == "claude-sonnet-5-6":
             return httpx.Response(529, json={"error": {"type": "overloaded_error"}})
         return httpx.Response(
             200,
@@ -1241,46 +1242,46 @@ def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> N
             },
         )
 
-    # 1. Auto-detecção por ANTHROPIC_API_KEY + fallback opus -> sonnet em 529
+    # 1. Auto-detecção por ANTHROPIC_API_KEY + fallback sonnet -> haiku em 529
     with create_llm_client_from_env(
         environ={"ANTHROPIC_API_KEY": "sk-ant-test"},
         transport=httpx.MockTransport(claude_handler),
         sleep_fn=lambda _: None,
     ) as claude_client:
         assert claude_client.provider == "claude"
-        assert claude_client.model == "claude-opus-5-6"
+        assert claude_client.model == "claude-sonnet-5-6"
         spec = claude_client.extract_job_spec(
             job_payload={"title": "Senior Backend"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec.must_haves == ["Python", "PostgreSQL"]
-        assert claude_client.model == "claude-sonnet-5-6"
-        assert claude_models_called == ["claude-opus-5-6", "claude-sonnet-5-6"]
+        assert claude_client.model == "claude-haiku-5-5"
+        assert claude_models_called == ["claude-sonnet-5-6", "claude-haiku-5-5"]
 
-    # 2. Aliases explícitos ('sonnet' e 'opus') + alias de provedor 'anthropic'
+    # 2. Aliases explícitos ('haiku' e 'sonnet') + alias de provedor 'anthropic'
     with create_llm_client_from_env(
         environ={"CLAUDE_API_KEY": "sk-ant-test"},
         provider_override="anthropic",
-        model_override="sonnet",
+        model_override="haiku",
         transport=httpx.MockTransport(claude_handler),
-    ) as sonnet_client:
-        assert sonnet_client.provider == "claude"
-        assert sonnet_client.model == "claude-sonnet-5-6"
-        spec_s = sonnet_client.extract_job_spec(
+    ) as haiku_client:
+        assert haiku_client.provider == "claude"
+        assert haiku_client.model == "claude-haiku-5-5"
+        spec_h = haiku_client.extract_job_spec(
             job_payload={"title": "Senior Backend"},
             evidence_graph=EvidenceGraph(),
         )
-        assert spec_s.detected_language == "en"
+        assert spec_h.detected_language == "en"
 
-    # 3. OpenAI: alias 'sol', fallback de modelo e retry sem temperature em HTTP 400
+    # 3. OpenAI: fallback sol -> terra e retry sem temperature em HTTP 400
     openai_calls: list[tuple[str, bool]] = []
 
     def openai_fallback_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         openai_calls.append((body["model"], "temperature" in body))
-        if body["model"] == "gpt-6.3-astra":
+        if body["model"] == "gpt-6.2-sol":
             return httpx.Response(404, json={"error": {"message": "model not found"}})
-        if body["model"] == "gpt-6.2-sol" and "temperature" in body:
+        if body["model"] == "gpt-6.1-terra" and "temperature" in body:
             return httpx.Response(
                 400,
                 json={"error": {"message": "Unsupported parameter: temperature"}},
@@ -1295,29 +1296,62 @@ def test_claude_provider_opus_sonnet_fallback_and_openai_supported_models() -> N
         transport=httpx.MockTransport(openai_fallback_handler),
         sleep_fn=lambda _: None,
     ) as openai_client:
-        assert openai_client.model == "gpt-6.3-astra"
+        assert openai_client.model == "gpt-6.2-sol"
         spec_o = openai_client.extract_job_spec(
             job_payload={"title": "Senior Backend"},
             evidence_graph=EvidenceGraph(),
         )
         assert spec_o.must_haves == ["Python", "PostgreSQL"]
-        assert openai_client.model == "gpt-6.2-sol"
+        assert openai_client.model == "gpt-6.1-terra"
         assert openai_calls == [
-            ("gpt-6.3-astra", True),
             ("gpt-6.2-sol", True),
-            ("gpt-6.2-sol", False),
+            ("gpt-6.1-terra", True),
+            ("gpt-6.1-terra", False),
         ]
 
-    # 4. Catálogo + subcomando CLI `ff-jobs models` lista Claude (Opus/Sonnet) e OpenAI
+    # Alias 'gpt-6' resolve para gpt-6.2-sol e '3.8-flash' para gemini-3.8-flash
+    with create_llm_client_from_env(
+        environ={"OPENAI_API_KEY": "sk-openai-test"},
+        model_override="gpt-6",
+        transport=httpx.MockTransport(openai_fallback_handler),
+    ) as gpt6_alias_client:
+        assert gpt6_alias_client.model == "gpt-6.2-sol"
+
+    with create_llm_client_from_env(
+        environ={"GEMINI_API_KEY": "gem-test"},
+        model_override="3.8-flash",
+    ) as gemini38_client:
+        assert gemini38_client.model == "gemini-3.8-flash"
+
+    # 4. Catálogo + subcomando CLI `ff-jobs models` lista apenas modelos mais simples/enxutos
     all_ids = {m.model_id for m in list_supported_models()}
-    assert {"claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.3-astra", "gpt-6.2-sol"} <= all_ids
+    assert {
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    } <= all_ids
+    assert {"gemini-4-neon", "gemini-4-carbon", "claude-opus-5-6", "gpt-6.3-astra"}.isdisjoint(
+        all_ids
+    )
 
     res_models = CliRunner().invoke(create_app(), ["models"])
     assert res_models.exit_code == 0, res_models.output
-    assert "claude-opus-5-6" in res_models.output
+    assert "gemini-helium" in res_models.output
+    assert "gemini-4-hydrogen" in res_models.output
+    assert "gemini-3.8-flash" in res_models.output
     assert "claude-sonnet-5-6" in res_models.output
-    assert "gpt-6.3-astra" in res_models.output
+    assert "claude-haiku-5-5" in res_models.output
     assert "gpt-6.2-sol" in res_models.output
+    assert "gpt-6.1-terra" in res_models.output
+    assert "gpt-6-luna" in res_models.output
+    assert "gemini-4-neon" not in res_models.output
+    assert "claude-opus-5-6" not in res_models.output
+    assert "gpt-6.3-astra" not in res_models.output
 
 
 def test_extract_job_spec_sends_candidate_profile_to_avoid_false_hard_blockers() -> None:
@@ -1452,34 +1486,34 @@ def test_cli_build_tracks_429_fallback_model_across_rich_report_and_sqlite(
     ).model_dump_json()
 
     wire_calls: list[tuple[str, int]] = []
-    carbon_calls = 0
+    hydrogen_calls = 0
 
     def quota_fallback_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal carbon_calls
-        # Modelo primário gemini-4-neon falha com 429 (cota esgotada)
-        if "/models/gemini-4-neon:generateContent" in request.url.path:
-            wire_calls.append(("gemini-4-neon", 429))
+        nonlocal hydrogen_calls
+        # Modelo primário gemini-helium falha com 429 (cota esgotada)
+        if "/models/gemini-helium:generateContent" in request.url.path:
+            wire_calls.append(("gemini-helium", 429))
             return httpx.Response(
                 429,
                 json={"error": {"code": 429, "message": "Quota exceeded, limit: 0"}},
             )
-        # Fallback 1 (gemini-4-carbon): responde 200 em extract_job_spec, depois esgota 429 no CV
-        if "/models/gemini-4-carbon:generateContent" in request.url.path:
-            carbon_calls += 1
-            if carbon_calls == 1:
-                wire_calls.append(("gemini-4-carbon", 200))
+        # Fallback 1 (gemini-4-hydrogen): responde 200 em extract_job_spec, depois esgota 429 no CV
+        if "/models/gemini-4-hydrogen:generateContent" in request.url.path:
+            hydrogen_calls += 1
+            if hydrogen_calls == 1:
+                wire_calls.append(("gemini-4-hydrogen", 200))
                 return httpx.Response(
                     200,
                     json={"candidates": [{"content": {"parts": [{"text": valid_spec_json}]}}]},
                 )
-            wire_calls.append(("gemini-4-carbon", 429))
+            wire_calls.append(("gemini-4-hydrogen", 429))
             return httpx.Response(
                 429,
                 json={"error": {"code": 429, "message": "PerDay quota exhausted"}},
             )
-        # Fallback 2 (gemini-4-hydrogen): responde 200 em synthesize_cv
-        if "/models/gemini-4-hydrogen:generateContent" in request.url.path:
-            wire_calls.append(("gemini-4-hydrogen", 200))
+        # Fallback 2 (gemini-3.8-flash): responde 200 em synthesize_cv
+        if "/models/gemini-3.8-flash:generateContent" in request.url.path:
+            wire_calls.append(("gemini-3.8-flash", 200))
             return httpx.Response(
                 200,
                 json={"candidates": [{"content": {"parts": [{"text": valid_cv_json}]}}]},
@@ -1501,19 +1535,19 @@ def test_cli_build_tracks_429_fallback_model_across_rich_report_and_sqlite(
     )
     assert res_build.exit_code == 0, res_build.output
 
-    # 0. Prova de fio: neon (429) -> carbon (200 spec) -> carbon (429 cv) -> hydrogen (200 cv)
+    # 0. Prova de fio: helium (429) -> hydrogen (200 spec / 429 cv) -> 3.8-flash (200 cv)
     assert wire_calls == [
-        ("gemini-4-neon", 429),
-        ("gemini-4-carbon", 200),
-        ("gemini-4-carbon", 429),
+        ("gemini-helium", 429),
         ("gemini-4-hydrogen", 200),
+        ("gemini-4-hydrogen", 429),
+        ("gemini-3.8-flash", 200),
     ]
 
     # 1. Prova na saída Rich do CLI
     flat_output = " ".join(res_build.output.split())
     assert "READY_TO_APPLY" in flat_output
-    assert "extract_job_spec=gemini-4-neon->gemini-4-carbon (fallback)" in flat_output
-    assert "synthesize_cv=gemini-4-neon->gemini-4-hydrogen (fallback)" in flat_output
+    assert "extract_job_spec=gemini-helium->gemini-4-hydrogen (fallback)" in flat_output
+    assert "synthesize_cv=gemini-helium->gemini-3.8-flash (fallback)" in flat_output
 
     # 2. Prova em verification_report.json
     report_file = output_dir / "fallback-python-role" / "verification_report.json"
@@ -1526,18 +1560,18 @@ def test_cli_build_tracks_429_fallback_model_across_rich_report_and_sqlite(
     assert llm_usage["extract_job_spec"] == {
         "stage": "extract_job_spec",
         "provider": "gemini",
-        "requested_model": "gemini-4-neon",
-        "actual_model": "gemini-4-carbon",
+        "requested_model": "gemini-helium",
+        "actual_model": "gemini-4-hydrogen",
         "fallback_used": True,
-        "tried_models": ["gemini-4-neon", "gemini-4-carbon"],
+        "tried_models": ["gemini-helium", "gemini-4-hydrogen"],
     }
     assert llm_usage["synthesize_cv"] == {
         "stage": "synthesize_cv",
         "provider": "gemini",
-        "requested_model": "gemini-4-neon",
-        "actual_model": "gemini-4-hydrogen",
+        "requested_model": "gemini-helium",
+        "actual_model": "gemini-3.8-flash",
         "fallback_used": True,
-        "tried_models": ["gemini-4-carbon", "gemini-4-hydrogen"],
+        "tried_models": ["gemini-4-hydrogen", "gemini-3.8-flash"],
     }
 
     # 3. Prova nas colunas ortogonais do SQLite jobs.db
@@ -1545,7 +1579,7 @@ def test_cli_build_tracks_429_fallback_model_across_rich_report_and_sqlite(
     assert persisted_job is not None
     assert persisted_job.status == JobStatus.READY_TO_APPLY
     assert persisted_job.llm_provider == "gemini"
-    assert persisted_job.extract_requested_model == "gemini-4-neon"
-    assert persisted_job.extract_actual_model == "gemini-4-carbon"
-    assert persisted_job.synth_requested_model == "gemini-4-neon"
-    assert persisted_job.synth_actual_model == "gemini-4-hydrogen"
+    assert persisted_job.extract_requested_model == "gemini-helium"
+    assert persisted_job.extract_actual_model == "gemini-4-hydrogen"
+    assert persisted_job.synth_requested_model == "gemini-helium"
+    assert persisted_job.synth_actual_model == "gemini-3.8-flash"

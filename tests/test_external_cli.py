@@ -904,7 +904,7 @@ def test_ca16_salary_airgap_sentinel_e2e_build_and_queue_indicators(
             200,
             json={
                 "choices": [{"message": {"content": content}}],
-                "model": "gpt-6.3-astra",
+                "model": "gpt-6.2-sol",
             },
         )
 

@@ -444,18 +444,18 @@ def test_cross_feature_e2e_on_migrated_legacy_jobs_db(
     ).model_dump_json()
     valid_cv_json = _make_cv_for_highlights(graph).model_dump_json()
 
-    carbon_calls = 0
+    hydrogen_calls = 0
 
     def fallback_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal carbon_calls
-        if "/models/gemini-4-neon:generateContent" in request.url.path:
+        nonlocal hydrogen_calls
+        if "/models/gemini-helium:generateContent" in request.url.path:
             return httpx.Response(
                 429,
                 json={"error": {"code": 429, "message": "Quota exceeded, limit: 0"}},
             )
-        if "/models/gemini-4-carbon:generateContent" in request.url.path:
-            carbon_calls += 1
-            if carbon_calls == 1:
+        if "/models/gemini-4-hydrogen:generateContent" in request.url.path:
+            hydrogen_calls += 1
+            if hydrogen_calls == 1:
                 return httpx.Response(
                     200,
                     json={"candidates": [{"content": {"parts": [{"text": valid_spec_json}]}}]},
@@ -464,7 +464,7 @@ def test_cross_feature_e2e_on_migrated_legacy_jobs_db(
                 429,
                 json={"error": {"code": 429, "message": "PerDay quota exhausted"}},
             )
-        if "/models/gemini-4-hydrogen:generateContent" in request.url.path:
+        if "/models/gemini-3.8-flash:generateContent" in request.url.path:
             return httpx.Response(
                 200,
                 json={"candidates": [{"content": {"parts": [{"text": valid_cv_json}]}}]},
@@ -514,8 +514,8 @@ def test_cross_feature_e2e_on_migrated_legacy_jobs_db(
     # ── Fase 1: Model Tracking ────────────────────────────────────────────────
     flat_build = " ".join(res_usd.output.split())
     assert "READY_TO_APPLY" in flat_build
-    assert "gemini-4-neon->gemini-4-carbon" in flat_build
-    assert "gemini-4-neon->gemini-4-hydrogen" in flat_build
+    assert "gemini-helium->gemini-4-hydrogen" in flat_build
+    assert "gemini-helium->gemini-3.8-flash" in flat_build
 
     job_dir = output_dir / "e2e-usd-annual-role"
     report = json.loads((job_dir / "verification_report.json").read_text(encoding="utf-8"))
@@ -523,21 +523,21 @@ def test_cross_feature_e2e_on_migrated_legacy_jobs_db(
     assert report["passed_gates"] == 5
     llm_usage = report["llm_usage"]
     assert llm_usage["provider"] == "gemini"
-    assert llm_usage["extract_job_spec"]["requested_model"] == "gemini-4-neon"
-    assert llm_usage["extract_job_spec"]["actual_model"] == "gemini-4-carbon"
+    assert llm_usage["extract_job_spec"]["requested_model"] == "gemini-helium"
+    assert llm_usage["extract_job_spec"]["actual_model"] == "gemini-4-hydrogen"
     assert llm_usage["extract_job_spec"]["fallback_used"] is True
-    assert llm_usage["synthesize_cv"]["requested_model"] == "gemini-4-neon"
-    assert llm_usage["synthesize_cv"]["actual_model"] == "gemini-4-hydrogen"
+    assert llm_usage["synthesize_cv"]["requested_model"] == "gemini-helium"
+    assert llm_usage["synthesize_cv"]["actual_model"] == "gemini-3.8-flash"
     assert llm_usage["synthesize_cv"]["fallback_used"] is True
 
     usd_job = repository.get_job("e2e-usd-annual-role")
     assert usd_job is not None
     assert usd_job.status == JobStatus.READY_TO_APPLY
     assert usd_job.llm_provider == "gemini"
-    assert usd_job.extract_requested_model == "gemini-4-neon"
-    assert usd_job.extract_actual_model == "gemini-4-carbon"
-    assert usd_job.synth_requested_model == "gemini-4-neon"
-    assert usd_job.synth_actual_model == "gemini-4-hydrogen"
+    assert usd_job.extract_requested_model == "gemini-helium"
+    assert usd_job.extract_actual_model == "gemini-4-hydrogen"
+    assert usd_job.synth_requested_model == "gemini-helium"
+    assert usd_job.synth_actual_model == "gemini-3.8-flash"
 
     # ── Fase 2: Faixa Salarial & Airgap ───────────────────────────────────────
     spec_usd = json.loads((job_dir / "job_spec.json").read_text(encoding="utf-8"))

@@ -140,8 +140,8 @@ def _make_eml(
 @pytest.mark.parametrize(
     ("provider", "model", "expected_path_substr"),
     [
-        ("openai", "gpt-4o-mini", "/chat/completions"),
-        ("gemini", "gemini-4-neon", ":generateContent"),
+        ("openai", "gpt-6-luna", "/chat/completions"),
+        ("gemini", "gemini-helium", ":generateContent"),
         ("claude", "claude-sonnet-5-6", "/v1/messages"),
         ("ollama", "llama3.2", "/api/chat"),
     ],

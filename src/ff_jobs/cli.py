@@ -1406,8 +1406,8 @@ def create_app(
             typer.Option(
                 "--model",
                 help=(
-                    "Modelo LLM (ex.: 'opus', 'sonnet', 'gpt-6.3-astra', 'neon', 'qwen3:14b'; "
-                    "sobrepõe FF_JOBS_LLM_MODEL)."
+                    "Modelo LLM (ex.: 'helium', 'hydrogen', '3.8-flash', 'sonnet', 'haiku', "
+                    "'gpt-6.2-sol', 'qwen3:14b'; sobrepõe FF_JOBS_LLM_MODEL)."
                 ),
             ),
         ] = None,
@@ -2105,7 +2105,9 @@ def create_app(
             str | None,
             typer.Option(
                 "--model",
-                help="Modelo LLM para Tier 2 (ex.: 'qwen3:14b', 'sonnet', 'neon').",
+                help=(
+                    "Modelo LLM para Tier 2 (ex.: 'qwen3:14b', 'sonnet', 'haiku', 'helium')."
+                ),
             ),
         ] = None,
         llm_base_url: Annotated[
