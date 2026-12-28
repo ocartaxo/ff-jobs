@@ -572,8 +572,15 @@ def test_ca10_ca11_ca12_ca13_ca14_enrich_externals_and_env_precedence(tmp_path: 
     env = {"FF_JOBS_DB_PATH": str(db_file), "FF_JOBS_META_CACHE_PATH": str(meta_cache)}
 
     # Validações pré-voo -> exit 2
-    res_no_slug = runner.invoke(cli_app, ["enrich-externals", "--jd-file", "x.txt"], env=env)
+    res_no_slug = runner.invoke(cli_app, ["enrich-externals", "--jd-file", "x.md"], env=env)
     assert res_no_slug.exit_code == 2
+    res_bad_ext = runner.invoke(
+        cli_app,
+        ["enrich-externals", "--slug", f"ext-{ext_403_id}", "--jd-file", "vaga.txt"],
+        env=env,
+    )
+    assert res_bad_ext.exit_code == 2
+    assert ".md" in res_bad_ext.output
     assert runner.invoke(cli_app, ["enrich-externals", "--re-enrich"], env=env).exit_code == 2
 
     # Dry-run não grava no banco
@@ -606,9 +613,12 @@ def test_ca10_ca11_ca12_ca13_ca14_enrich_externals_and_env_precedence(tmp_path: 
     assert q.get_item(f"ext-{ext_403_id}").state == "NEEDS_MANUAL"  # type: ignore[union-attr]
     assert q.get_item(f"ext-{ext_ssrf_id}").state == "FAILED"  # type: ignore[union-attr]
 
-    # CA-13: manual via --jd-file (para NEEDS_MANUAL e para vaga sem link)
-    jd_path = tmp_path / "vaga.txt"
-    jd_path.write_text("Backend Python and PostgreSQL role in Remote Brazil.", encoding="utf-8")
+    # CA-13: manual via --jd-file Markdown (para vaga sem link e para NEEDS_MANUAL)
+    jd_path = tmp_path / "vaga.md"
+    jd_path.write_text(
+        "# Backend Engineer\n\n- Stack: _Python_ e `PostgreSQL` em Remote Brazil.\n",
+        encoding="utf-8",
+    )
     res_manual = runner.invoke(
         cli_app,
         [
@@ -628,8 +638,68 @@ def test_ca10_ca11_ca12_ca13_ca14_enrich_externals_and_env_precedence(tmp_path: 
     nolink_job = repo.get_job(f"ext-{ext_nolink_id}")
     assert nolink_job is not None and nolink_job.enriched_at is not None
     assert nolink_job.hiring_models == ("pj",)
+    assert "python" in nolink_job.raw_payload["skills"]
+    assert "postgres" in nolink_job.raw_payload["skills"]
     nolink_q = q.get_item(f"ext-{ext_nolink_id}")
     assert nolink_q is not None and nolink_q.state == "DONE" and nolink_q.url is None
+
+    # Frontmatter YAML em .markdown + precedência de flag CLI sobre frontmatter
+    jd_fm_path = tmp_path / "vaga_403.markdown"
+    jd_fm_path.write_text(
+        "---\n"
+        "local: São Paulo - SP\n"
+        "modelo: clt\n"
+        "salario: R$ 15.000/mês\n"
+        "seniority: sênior\n"
+        "---\n\n"
+        "## Vaga iFood\n"
+        "Atuação com **Kubernetes**, _Go_ e `Docker` em plataforma CI/CD.\n",
+        encoding="utf-8",
+    )
+    res_fm = runner.invoke(
+        cli_app,
+        [
+            "enrich-externals",
+            "--slug",
+            f"ext-{ext_403_id}",
+            "--jd-file",
+            str(jd_fm_path),
+            "--modelo",
+            "pj",
+        ],
+        env=env,
+    )
+    assert res_fm.exit_code == 0, res_fm.output
+    job_403 = repo.get_job(f"ext-{ext_403_id}")
+    assert job_403 is not None and job_403.enriched_at is not None
+    assert job_403.hiring_models == ("pj",)
+    assert job_403.raw_payload["location"] == "São Paulo - SP"
+    assert job_403.salary_monthly_min == pytest.approx(15000.0)
+    assert "kubernetes" in job_403.raw_payload["skills"]
+    assert "go" in job_403.raw_payload["skills"]
+    assert "docker" in job_403.raw_payload["skills"]
+    assert q.get_item(f"ext-{ext_403_id}").state == "DONE"  # type: ignore[union-attr]
+
+    # Extensão .MD em maiúsculas também é aceita
+    jd_upper_path = tmp_path / "VAGA_UPPER.MD"
+    jd_upper_path.write_text(
+        "### Platform Engineer\nExperiência com **Python** e **Docker** em produção.\n",
+        encoding="utf-8",
+    )
+    res_upper = runner.invoke(
+        cli_app,
+        [
+            "enrich-externals",
+            "--slug",
+            f"ext-{ext_403_id}",
+            "--jd-file",
+            str(jd_upper_path),
+            "--dry-run",
+        ],
+        env=env,
+    )
+    assert res_upper.exit_code == 0, res_upper.output
+    assert "DRY-RUN" in res_upper.output
 
 
 def test_ca15_routing_mark_applied_dismiss_inbox_sync_and_stats_dedup(tmp_path: Path) -> None:
@@ -801,9 +871,10 @@ def test_ca16_salary_airgap_sentinel_e2e_build_and_queue_indicators(
         )
     )
 
-    jd_file = tmp_path / "jd.txt"
+    jd_file = tmp_path / "jd.md"
     jd_file.write_text(
-        "Senior Python Engineer building FastAPI services with PostgreSQL, Docker and AWS.",
+        "# Senior Python Engineer\n\n"
+        "Building FastAPI services with **PostgreSQL**, `Docker` and AWS.\n",
         encoding="utf-8",
     )
 

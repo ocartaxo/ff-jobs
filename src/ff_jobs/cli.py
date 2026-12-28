@@ -63,7 +63,9 @@ from ff_jobs.external_collector import (
     HTTPExternalJobCollector,
     normalize_enriched_job,
     parse_hiring_models_override,
+    parse_manual_markdown_jd,
     resolve_enrich_timeout,
+    validate_manual_jd_file_path,
 )
 from ff_jobs.llm import (
     LLMClient,
@@ -101,7 +103,6 @@ from ff_jobs.rejected import (
 from ff_jobs.salary import format_salary_info
 from ff_jobs.schemas import (
     EXTERNAL_CLEARABLE_FIELDS,
-    CollectedExternalJob,
     DismissReasonCode,
     DismissSource,
     EmailCategory,
@@ -110,7 +111,6 @@ from ff_jobs.schemas import (
     ExternalJobRemote,
     ExternalJobUpsertPayload,
     external_slug_from_id,
-    strip_nul_bytes,
     validate_uuid4,
 )
 from ff_jobs.verify import DEFAULT_BASELINE_PATH
@@ -278,28 +278,21 @@ def _run_enrichment_batch(
             )
 
         if jd_file is not None:
+            validate_manual_jd_file_path(jd_file)
             if not jd_file.is_file():
                 raise FileNotFoundError(f"Arquivo de descrição não encontrado: {jd_file}")
-            raw_jd = jd_file.read_text(encoding="utf-8")
+            raw_jd = jd_file.read_text(encoding="utf-8-sig")
         else:
             raw_jd = sys.stdin.read()
 
-        manual_text = strip_nul_bytes(raw_jd).strip()
-        if not manual_text:
-            raise ValueError("Descrição manual vazia após remoção de espaços.")
+        collected_manual = parse_manual_markdown_jd(raw_jd)
+        manual_text = collected_manual.description_md
         if len(manual_text) < 100:
             console.print(
                 "[yellow]Aviso:[/yellow] Descrição manual possui menos de 100 caracteres; "
                 "aceita por ser entrada manual explícita."
             )
 
-        collected_manual = CollectedExternalJob(
-            collection_method="manual",
-            title=job.title or None,
-            company_name=job.company or None,
-            apply_url=job.apply_url or None,
-            description_md=manual_text,
-        )
         normalized = normalize_enriched_job(
             job_slug=job.slug,
             external_id=job.external_id,
@@ -951,11 +944,20 @@ def create_app(
         ] = False,
         jd_file: Annotated[
             Path | None,
-            typer.Option("--jd-file", help="Descrição manual UTF-8 em arquivo (exige --slug)."),
+            typer.Option(
+                "--jd-file",
+                help=(
+                    "Descrição manual em arquivo Markdown UTF-8 "
+                    "(.md/.markdown, com frontmatter YAML opcional; exige --slug)."
+                ),
+            ),
         ] = None,
         jd_stdin: Annotated[
             bool,
-            typer.Option("--jd-stdin", help="Descrição manual via stdin (exige --slug)."),
+            typer.Option(
+                "--jd-stdin",
+                help="Descrição manual em Markdown UTF-8 via stdin (exige --slug).",
+            ),
         ] = False,
         local: Annotated[
             str | None,
@@ -1021,6 +1023,12 @@ def create_app(
                 "--jd-file e --jd-stdin exigem --slug.",
             )
             raise typer.Exit(code=2)
+        if jd_file is not None:
+            try:
+                validate_manual_jd_file_path(jd_file)
+            except ValueError as exc:
+                _print_error(err_console, "Validação pré-voo (--jd-file)", exc)
+                raise typer.Exit(code=2) from exc
         if re_enrich and slug is None and not all_items:
             _print_error(
                 err_console,
