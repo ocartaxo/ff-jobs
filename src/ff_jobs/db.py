@@ -2004,6 +2004,20 @@ class JobRepository:
             rows = conn.execute(f"SELECT {cols_sql} FROM jobs ORDER BY slug ASC").fetchall()
         return [_row_to_job_record(row) for row in rows]
 
+    def list_dismissed_jobs(self) -> list[JobRecord]:
+        """Lista vagas com `dismissed = 1` em ordem determinística (`updated_at DESC, slug ASC`)."""
+        with self.transaction() as conn:
+            cols_sql = _jobs_select_sql(conn)
+            rows = conn.execute(
+                f"""
+                SELECT {cols_sql}
+                FROM jobs
+                WHERE dismissed = 1
+                ORDER BY updated_at DESC, slug ASC
+                """
+            ).fetchall()
+        return [_row_to_job_record(row) for row in rows]
+
     def update_job_stage(
         self,
         slug: str,

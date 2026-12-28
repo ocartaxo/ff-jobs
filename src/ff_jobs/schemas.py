@@ -943,6 +943,32 @@ class RejectedReport(StrictSchema):
     computed_at: str | None = None
 
 
+class DismissedJobEntry(StrictSchema):
+    """Resumo tabular de uma vaga marcada como `DISMISSED` (`dismissed = 1`)."""
+
+    slug: NonBlankStr
+    company: str = ""
+    title: str = ""
+    match_score: float | None = None
+    salary_display: str | None = None
+    artifact_or_reason: str = ""
+    cv_pdf_path: str | None = None
+    dismiss_source: str | None = None
+    dismiss_reason_code: str | None = None
+    updated_at: str = ""
+    job_source: JobSource = "catalog"
+
+
+class DismissedReport(StrictSchema):
+    """Relatório determinístico consolidado de vagas `DISMISSED` (`ff-jobs dismissed`)."""
+
+    total_dismissed: int = Field(default=0, ge=0)
+    source_filter: str | None = None
+    since_days: int | None = Field(default=None, ge=1)
+    items: list[DismissedJobEntry] = Field(default_factory=list)
+    computed_at: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Contratos de Vagas Externas e Fila de Enriquecimento (v0.2.0)
 # ---------------------------------------------------------------------------
