@@ -144,11 +144,22 @@ dependencies = [
 
 
 def _prepare_legacy_snapshot(target_db: Path) -> dict[str, int]:
-    """Copia `data/jobs.db` real (se existir) ou cria snapshot legado sintético em `tmp_path`."""
+    """Copia `data/jobs.db` real se pré-migração, senão cria snapshot legado sintético."""
     target_db.parent.mkdir(parents=True, exist_ok=True)
+    copied_real = False
     if REAL_JOBS_DB.is_file():
-        shutil.copy2(REAL_JOBS_DB, target_db)
-    else:
+        ro_conn = sqlite3.connect(f"file:{REAL_JOBS_DB.as_posix()}?mode=ro", uri=True)
+        try:
+            real_cols = {
+                row[1] for row in ro_conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+        finally:
+            ro_conn.close()
+        if "llm_provider" not in real_cols and "salary_source" not in real_cols:
+            shutil.copy2(REAL_JOBS_DB, target_db)
+            copied_real = True
+
+    if not copied_real:
         conn = sqlite3.connect(target_db)
         try:
             conn.execute(_LEGACY_JOBS_DDL)
