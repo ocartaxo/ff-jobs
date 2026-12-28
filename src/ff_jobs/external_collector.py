@@ -11,13 +11,15 @@ import socket
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Final
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
+import yaml
 
 from ff_jobs.rebase import CatalogMeta
 from ff_jobs.salary import infer_contract_model, resolve_job_salary
@@ -44,6 +46,7 @@ MIN_AUTO_DESCRIPTION_CHARS: Final[int] = 100
 ALLOWED_HIRING_MODELS: Final[frozenset[str]] = frozenset(
     {"clt", "pj", "eor", "nao-informado"}
 )
+ALLOWED_MANUAL_JD_EXTENSIONS: Final[frozenset[str]] = frozenset({".md", ".markdown"})
 
 _CGNAT_NETWORK: Final[ipaddress.IPv4Network] = ipaddress.IPv4Network("100.64.0.0/10")
 
@@ -1259,17 +1262,37 @@ def _match_short_or_ambiguous_slug(slug: str, text: str) -> bool:
     return False
 
 
+def _normalize_markdown_for_skill_matching(text: str) -> str:
+    """Remove sintaxe Markdown superficial apenas para matching lexical sem mutar o texto salvo."""
+    cleaned = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", r"\1", cleaned)
+    cleaned = re.sub(r"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"\1", cleaned)
+    cleaned = re.sub(
+        r"^[ \t]*```+[ \t]*([A-Za-z0-9_+.-]*)[ \t]*$",
+        r" \1 ",
+        cleaned,
+        flags=re.MULTILINE,
+    )
+    cleaned = re.sub(r"`+([^`\n]+)`+", r"\1", cleaned)
+    return cleaned
+
+
 def extract_tier1_skills(text: str, catalog_meta: CatalogMeta) -> list[str]:
     """Extrai *slugs* oficiais de `skills` deterministicamente (`0` tokens LLM)."""
     if not text or not text.strip():
         return []
 
+    normalized_text = _normalize_markdown_for_skill_matching(text)
     alias_map = _build_skill_alias_map(catalog_meta)
     matched: list[str] = []
 
     for slug in sorted(alias_map):
         if slug in _SHORT_OR_AMBIGUOUS_SLUGS:
-            if _match_short_or_ambiguous_slug(slug, text):
+            if _match_short_or_ambiguous_slug(slug, normalized_text):
                 matched.append(slug)
             continue
 
@@ -1285,13 +1308,137 @@ def extract_tier1_skills(text: str, catalog_meta: CatalogMeta) -> list[str]:
                 rf"(?<![A-Za-z0-9_+#.]){escaped}"
                 r"(?![A-Za-z0-9_+#]|\.[A-Za-z0-9_])"
             )
-            if re.search(pattern, text, re.IGNORECASE):
+            if re.search(pattern, normalized_text, re.IGNORECASE):
                 found = True
                 break
         if found:
             matched.append(slug)
 
     return matched
+
+
+def validate_manual_jd_file_path(jd_file: Path) -> None:
+    """Valida que `--jd-file` aponta para um arquivo Markdown (`.md` ou `.markdown`)."""
+    if jd_file.suffix.lower() not in ALLOWED_MANUAL_JD_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_MANUAL_JD_EXTENSIONS, key=len))
+        raise ValueError(
+            f"Arquivo de descrição manual inválido ({jd_file.name!r}): "
+            f"use arquivo Markdown com extensão {allowed}."
+        )
+
+
+def _pick_frontmatter_str(meta: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        val = meta.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str):
+            cleaned = strip_nul_bytes(val).strip()
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _pick_frontmatter_scalar_str(meta: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        val = meta.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str):
+            cleaned = strip_nul_bytes(val).strip()
+            if cleaned:
+                return cleaned
+        elif isinstance(val, int | float):
+            return str(val)
+    return None
+
+
+def _pick_frontmatter_published_at(meta: Mapping[str, Any]) -> str | None:
+    val = meta.get("published_at")
+    if val is None:
+        return None
+    if isinstance(val, datetime | date):
+        return val.isoformat()
+    if isinstance(val, str):
+        cleaned = strip_nul_bytes(val).strip()
+        return cleaned or None
+    return None
+
+
+def _pick_frontmatter_hiring_models(meta: Mapping[str, Any]) -> list[str]:
+    for key in ("modelo", "hiring_models", "contrato"):
+        if key not in meta or meta[key] is None:
+            continue
+        raw_val = meta[key]
+        if isinstance(raw_val, str):
+            cleaned = strip_nul_bytes(raw_val).strip()
+            return parse_hiring_models_override(cleaned) if cleaned else []
+        if isinstance(raw_val, list):
+            items: list[str] = []
+            for item in raw_val:
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"Campo '{key}' no frontmatter YAML deve conter strings válidas."
+                    )
+                cleaned_item = strip_nul_bytes(item).strip()
+                if cleaned_item:
+                    items.append(cleaned_item)
+            return parse_hiring_models_override(",".join(items)) if items else []
+        raise ValueError(
+            f"Campo '{key}' no frontmatter YAML deve ser texto CSV ou lista de strings."
+        )
+    return []
+
+
+def parse_manual_markdown_jd(raw_content: str) -> CollectedExternalJob:
+    """Interpreta descrição manual em Markdown UTF-8 com frontmatter YAML opcional."""
+    normalized = strip_nul_bytes(raw_content)
+    if normalized.startswith("\ufeff"):
+        normalized = normalized[1:]
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
+
+    frontmatter_meta: dict[str, Any] = {}
+    body_raw = normalized
+
+    opening = re.match(r"^---[ \t]*\n", normalized)
+    if opening is not None:
+        rest = normalized[opening.end() :]
+        closing = re.search(r"^(?:---|\.\.\.)[ \t]*(?:\n|\Z)", rest, re.MULTILINE)
+        if closing is not None:
+            yaml_block = rest[: closing.start()]
+            body_raw = rest[closing.end() :]
+            try:
+                parsed_yaml = yaml.safe_load(yaml_block)
+            except yaml.YAMLError as exc:
+                raise ValueError(
+                    f"Frontmatter YAML inválido no arquivo Markdown: {exc}"
+                ) from exc
+            if parsed_yaml is not None:
+                if not isinstance(parsed_yaml, Mapping):
+                    raise ValueError(
+                        "Frontmatter YAML no arquivo Markdown deve ser um mapeamento chave-valor."
+                    )
+                frontmatter_meta = {
+                    str(k).strip().lower(): v for k, v in parsed_yaml.items() if k is not None
+                }
+
+    body = body_raw.strip()
+    if not body:
+        raise ValueError("Descrição manual vazia após remoção de espaços.")
+
+    return CollectedExternalJob(
+        collection_method="manual",
+        title=_pick_frontmatter_str(frontmatter_meta, "title", "cargo"),
+        company_name=_pick_frontmatter_str(frontmatter_meta, "company", "empresa"),
+        location=_pick_frontmatter_str(frontmatter_meta, "local", "location"),
+        work_mode=_pick_frontmatter_str(frontmatter_meta, "work_mode", "modalidade"),
+        seniority=_pick_frontmatter_str(frontmatter_meta, "seniority", "senioridade"),
+        published_at=_pick_frontmatter_published_at(frontmatter_meta),
+        apply_url=_pick_frontmatter_str(frontmatter_meta, "apply_url", "link", "url"),
+        description_md=body,
+        salary_raw=_pick_frontmatter_scalar_str(frontmatter_meta, "salario", "salary"),
+        hiring_models=_pick_frontmatter_hiring_models(frontmatter_meta),
+    )
 
 
 @dataclass(frozen=True, slots=True)
