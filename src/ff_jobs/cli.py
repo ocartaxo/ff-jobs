@@ -37,6 +37,11 @@ from ff_jobs.db import (
     JobStatus,
     ReadyQueueItem,
 )
+from ff_jobs.dismissed import (
+    compute_dismissed_report,
+    export_dismissed_report,
+    format_dismissed_report_json,
+)
 from ff_jobs.email_client import (
     EmailClientError,
     EmailProvider,
@@ -1764,6 +1769,96 @@ def create_app(
 
         remote_msg = " + ocultada no Rebase" if hide_remote else ""
         console.print(f"[bold green]Vaga {slug!r} descartada localmente{remote_msg}.[/bold green]")
+
+    @cli_app.command("dismissed")
+    def cmd_dismissed(
+        source: Annotated[
+            str | None,
+            typer.Option(
+                "--source",
+                help="Filtra por dismiss_source (cutoff, manual, remote, build_exhausted).",
+            ),
+        ] = None,
+        since_days: Annotated[
+            int | None,
+            typer.Option(
+                "--since-days",
+                min=1,
+                help="Considera apenas vagas atualizadas nos últimos N dias.",
+            ),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            typer.Option(
+                "--limit",
+                min=1,
+                help="Limite máximo de vagas exibidas no relatório.",
+            ),
+        ] = None,
+        export_path: Annotated[
+            Path | None,
+            typer.Option(
+                "--export",
+                help="Exporta relatório em Markdown ou JSON (ex.: output/dismissed.md).",
+            ),
+        ] = None,
+        as_json: Annotated[
+            bool,
+            typer.Option(
+                "--json",
+                help="Emite `DismissedReport` em JSON puro na saída padrão.",
+            ),
+        ] = False,
+        db_path: Annotated[
+            Path,
+            typer.Option("--db-path", envvar="FF_JOBS_DB_PATH"),
+        ] = DEFAULT_DB_PATH,
+    ) -> None:
+        """Gera relatório determinístico de vagas em estado DISMISSED (`dismissed = 1`)."""
+        try:
+            repository = JobRepository(db_path, clock=resolved_clock)
+            report = compute_dismissed_report(
+                repository,
+                source=source,
+                since_days=since_days,
+                limit=limit,
+                clock=resolved_clock,
+            )
+            if export_path is not None:
+                export_dismissed_report(report, export_path, as_json=as_json)
+        except (ValueError, FFJobsDBError, OSError) as exc:
+            _print_error(err_console, "Erro em dismissed", exc)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(format_dismissed_report_json(report), nl=False)
+            return
+
+        console.print(f"[bold]Vagas DISMISSED:[/bold] {report.total_dismissed}")
+
+        if not report.items:
+            console.print("[dim]Nenhuma vaga em estado DISMISSED encontrada.[/dim]")
+        else:
+            table = Table(title=f"Relatório de Vagas DISMISSED ({len(report.items)})")
+            table.add_column("Slug", style="cyan")
+            table.add_column("Empresa")
+            table.add_column("Score", justify="right", no_wrap=True)
+            table.add_column("Faixa de Valor Estimado", style="green")
+            table.add_column("Artefato / Motivo")
+
+            for item in report.items:
+                score_str = f"{item.match_score:.2f}" if item.match_score is not None else "-"
+                table.add_row(
+                    escape_markup(item.slug),
+                    escape_markup(item.company or "-"),
+                    score_str,
+                    escape_markup(item.salary_display or "-"),
+                    escape_markup(item.artifact_or_reason or "-"),
+                )
+            console.print(table)
+
+        if export_path is not None:
+            console.print(f"[green]Relatório exportado em:[/green] {export_path}")
 
     @cli_app.command("reevaluate")
     def cmd_reevaluate(
